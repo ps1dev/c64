@@ -504,18 +504,22 @@ void exitWith(Emitter& e, uint32_t pc, uint32_t reason) {
     e.j(s_exitCommon);
 }
 
-// Jump to the block for a static guest pc, or exit to the dispatcher with it.
-void chainStatic(Emitter& e, uint32_t target) {
-    uint32_t addr = (uint32_t)&s_table[target];
+// Jump to table[target] if it holds a block, or exit to the dispatcher with
+// target and reason.
+void emitChainJump(Emitter& e, void** table, uint32_t target, uint32_t reason) {
+    uint32_t addr = (uint32_t)&table[target];
     e.lui(T0, (addr + 0x8000) >> 16);
     e.lw(T0, (int16_t)(addr & 0xffff), T0);
     e.ori(V0, ZERO, target);
     uint32_t b = e.beq(T0, ZERO);
     e.jr(T0);
     e.patch(b, e.here());
-    e.ori(A1, ZERO, EXIT_CHAIN);
+    e.ori(A1, ZERO, reason);
     e.j(s_exitCommon);
 }
+
+// Jump to the block for a static guest pc, or exit to the dispatcher with it.
+void chainStatic(Emitter& e, uint32_t target) { emitChainJump(e, s_table, target, EXIT_CHAIN); }
 
 // Same with the guest pc in a register.
 void chainDynamic(Emitter& e, int r) {
@@ -676,14 +680,7 @@ struct Translator {
         e.addu(T7, rA, m);
         e.addu(T7, T7, rC);
         e.andi(rZ, T7, 0xff);  // Z from the binary sum
-        if (vLive()) {
-            e.xor_(T6, rA, m);
-            e.nor(T6, T6, ZERO);
-            e.xor_(T7, rA, T5);
-            e.and_(T6, T6, T7);
-            e.srl(rV, T6, 7);
-            e.andi(rV, rV, 1);
-        }
+        if (vLive()) adcOverflow(m, T5, T6, T7);
         e.sltiu(T6, T5, 0x91);
         uint32_t b3 = e.bne(T6, ZERO);
         e.addiu(T5, T5, 0x60);
@@ -1016,17 +1013,20 @@ struct Translator {
         nz = NZ_MAT;
     }
 
+    // V = bit 7 of ~(A ^ m) & (A ^ sum), using scratch registers t0 and t1.
+    void adcOverflow(int m, int sum, int t0, int t1) {
+        e.xor_(t0, rA, m);
+        e.nor(t0, t0, ZERO);
+        e.xor_(t1, rA, sum);
+        e.and_(t0, t0, t1);
+        e.srl(rV, t0, 7);
+        e.andi(rV, rV, 1);
+    }
+
     void adc(int m) {
         e.addu(T4, rA, m);
         e.addu(T4, T4, rC);
-        if (vLive()) {
-            e.xor_(T5, rA, m);
-            e.nor(T5, T5, ZERO);
-            e.xor_(T6, rA, T4);
-            e.and_(T5, T5, T6);
-            e.srl(rV, T5, 7);
-            e.andi(rV, rV, 1);
-        }
+        if (vLive()) adcOverflow(m, T4, T5, T6);
         if (cLive()) e.srl(rC, T4, 8);
         e.andi(rA, T4, 0xff);
         nz = NZ_A;
@@ -1732,15 +1732,7 @@ void* compile(State& st, uint32_t start, bool dec) {
 
     if (entryCheck) {
         e.patch(decBranch, e.here());
-        uint32_t addr = (uint32_t)&s_tableD[start];
-        e.lui(T0, (addr + 0x8000) >> 16);
-        e.lw(T0, (int16_t)(addr & 0xffff), T0);
-        e.ori(V0, ZERO, start);
-        uint32_t miss = e.beq(T0, ZERO);
-        e.jr(T0);
-        e.patch(miss, e.here());
-        e.ori(A1, ZERO, EXIT_DECIMAL);
-        e.j(s_exitCommon);
+        emitChainJump(e, s_tableD, start, EXIT_DECIMAL);
     }
     e.patch(budBranch, e.here());
     e.addiu(rCYC, rCYC, total);
