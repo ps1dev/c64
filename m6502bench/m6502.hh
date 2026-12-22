@@ -118,6 +118,8 @@ struct FlatBus {
     static constexpr bool hasColor = false;
     static inline uint8_t* colorRam() { return nullptr; }
     static inline const bool* ioMappedFlag() { return nullptr; }
+    // One bit per 4K page: set where a write has to go through write().
+    static inline const uint32_t* slowMap() { return nullptr; }
 };
 
 // Pushes PC and P with B clear, sets I, and loads PC from the vector.
@@ -134,7 +136,8 @@ static inline void interrupt(State& st, uint32_t vector) {
     st.cycles += 7;
 }
 
-// BlockMode stops after any c_endsBlock instruction. Smc enables the codeBits
+// BlockMode stops after any c_endsBlock instruction that does not stay in pages
+// 0 and 1, where nothing is ever translated. Smc enables the codeBits
 // check on every store.
 template <bool BlockMode = false, bool Smc = false, typename Bus = FlatBus>
 __attribute__((noinline)) static Stop run(State& st, uint32_t budget) {
@@ -557,7 +560,7 @@ __attribute__((noinline)) static Stop run(State& st, uint32_t budget) {
             why = Stop::Smc;
             break;
         }
-        if (BlockMode && c_endsBlock[op]) break;
+        if (BlockMode && c_endsBlock[op] && pc >= 0x200) break;
     }
 out:
     st.cycles = cyc;

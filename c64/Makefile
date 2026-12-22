@@ -5,10 +5,19 @@ SRCS = \
 c64.cpp \
 c64jit.cpp \
 c64main.cpp \
+disc.cpp \
+render.cpp \
+sid.cpp \
+sidout.cpp \
 
 CPPFLAGS += -I../nugget
 CXXFLAGS = -std=c++20
-CPPFLAGS += -O3 $(EXTRA)
+CPPFLAGS += $(EXTRA)
+BUILD ?= ReleaseFast
+
+# A failed checksum or extraction must not leave trex.zip/trex.prg behind for a
+# retry to treat as up to date.
+.DELETE_ON_ERROR:
 
 # The ROMs are MEGA65 Open ROMs (LGPL-3), fetched at build time rather than
 # kept in this tree. Pinned to a commit so the build is reproducible.
@@ -25,14 +34,27 @@ roms.h: basic_generic.rom kernal_generic.rom chargen_openroms.rom
 
 c64main.o c64main.dep: roms.h
 
-# PRG=<name> builds prg/<name>.c with cc65 and starts it at PRG_ENTRY once the
-# machine reaches READY. The KERNAL is all a cc65 program needs.
+# GAME=trex builds in T-Rex 64 by Maciej Malecki (MIT licence,
+# https://github.com/maciejmalecki/trex64), fetched from its release.
+ifeq ($(GAME),trex)
+PRG = trex
+CPPFLAGS += -DC64_GAME
+trex.zip:
+	curl -sSLf -o $@ https://github.com/maciejmalecki/trex64/releases/download/1.0.2/trex.zip
+	echo "f3b16db9b0811041f42f64503ff2abe253d9a53f93e296cbbd33792ccaed958a  $@" | sha256sum -c -
+trex.prg: trex.zip
+	unzip -p $< rex.prg > $@
+endif
+
+# PRG=<name> builds prg/<name>.c with cc65 into the program and starts it once the
+# machine reaches READY. Without either, GAME.PRG is loaded from the disc. The KERNAL is all a cc65 program needs.
 ifdef PRG
 CL65 ?= cl65
-PRG_ENTRY ?= 0x080d
-CPPFLAGS += -DC64_PRG=$(PRG_ENTRY)
+CPPFLAGS += -DC64_PRG
+ifndef GAME
 $(PRG).prg: prg/$(PRG).c
 	$(CL65) -t c64 -O -o $@ $<
+endif
 prg.h: $(PRG).prg
 	xxd -i -n c_prg $< | sed 's/^unsigned char/static const unsigned char/; s/^unsigned int/static const unsigned int/' > $@
 c64main.o c64main.dep: prg.h

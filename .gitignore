@@ -3,3 +3,10 @@
 *.elf
 *.map
 *.ps-exe
+host/run
+host/listen
+*.rom
+roms.h
+prg.h
+*.prg
+*.zip
