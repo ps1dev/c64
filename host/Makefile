@@ -7,10 +7,10 @@ ROMS = basic_generic.rom kernal_generic.rom chargen_openroms.rom
 
 all: run listen $(ROMS)
 
-run: run.cpp ../c64/sid.cpp ../c64/sid.hh gpu.cpp stub/psyqo/gpu.hh vicref.cpp vicref.hh ../c64/render.cpp ../c64/render.hh ../c64/c64.cpp ../c64/c64.hh ../c64/palette.hh ../m6502bench/m6502.hh
+run: run.cpp ../c64/sid.cpp ../c64/sid.hh gpu.cpp stub/psyqo/gpu.hh vicref.cpp vicref.hh ../c64/render.cpp ../c64/render.hh ../c64/c64.cpp ../c64/c64.hh ../c64/idle.hh ../c64/palette.hh ../m6502bench/m6502.hh
 	$(CXX) $(CXXFLAGS) -o $@ run.cpp gpu.cpp vicref.cpp ../c64/render.cpp ../c64/c64.cpp ../c64/sid.cpp
 
-listen: listen.cpp ../c64/c64.cpp ../c64/c64.hh ../c64/sid.cpp ../c64/sid.hh ../m6502bench/m6502.hh
+listen: listen.cpp ../c64/c64.cpp ../c64/c64.hh ../c64/idle.hh ../c64/sid.cpp ../c64/sid.hh ../m6502bench/m6502.hh
 	$(CXX) $(CXXFLAGS) -DC64_HOST_ONLY -o $@ listen.cpp ../c64/c64.cpp ../c64/sid.cpp
 
 $(ROMS):

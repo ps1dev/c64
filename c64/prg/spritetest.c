@@ -73,9 +73,9 @@ int main(void) {
         VIC[0x02] = 200 - (t & 127);         /* sprite 1 X */
         VIC[0x03] = 110;
         VIC[0x04] = 60 + (t & 63);           /* sprite 2 X, moving right */
-        VIC[0x05] = 150;
+        VIC[0x05] = 170; /* clear of sprite 1, which ends at 152 */
         VIC[0x06] = 120 - (t & 63);          /* sprite 3 X, moving left: they cross near t&63==30 */
-        VIC[0x07] = 150;
+        VIC[0x07] = 170; /* clear of sprite 1, which ends at 152 */
         VIC[0x10] = 0;
         VIC[0x20] = (VIC[0x1e] & 0x0c) == 0x0c ? 1 : 14; /* white border on 2&3 collision */
         t++;

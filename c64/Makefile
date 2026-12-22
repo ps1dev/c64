@@ -15,6 +15,10 @@ CXXFLAGS = -std=c++20
 CPPFLAGS += $(EXTRA)
 BUILD ?= ReleaseFast
 
+# A failed checksum or extraction must not leave trex.zip/trex.prg behind for a
+# retry to treat as up to date.
+.DELETE_ON_ERROR:
+
 # The ROMs are MEGA65 Open ROMs (LGPL-3), fetched at build time rather than
 # kept in this tree. Pinned to a commit so the build is reproducible.
 OPENROMS_URL = https://raw.githubusercontent.com/MEGA65/open-roms/f9a1bab1fddc99aeb872ca7c15dac71197c86ac7/bin

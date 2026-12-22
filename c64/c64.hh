@@ -148,12 +148,6 @@ uint32_t loadPrg(const uint8_t* prg, uint32_t len);
 // Queues up to 10 PETSCII characters in the KERNAL keyboard buffer.
 void typeKeys(const char* s);
 
-#ifdef C64_PROF
-// Sum of sysclk ticks spent inside the CPU core, and the number of core calls.
-uint16_t profTick();
-extern uint32_t g_profRun, g_profCalls;
-#endif
-
 uint32_t ioRead(uint32_t a, uint32_t cyc);
 bool slowWrite(uint32_t a, uint8_t v, uint32_t cyc);
 bool irqPending();
@@ -165,6 +159,10 @@ extern void (*g_bankHook)(uint32_t lo, uint32_t hi);
 // The CPU core runFrame drives: the interpreter, or the recompiler when set.
 extern m6502::Stop (*g_core)(m6502::State& st, uint32_t budget);
 
+#ifdef C64_REF
+void refStore(uint32_t cyc);  // memory the VIC-II may see is about to change
+#endif
+
 struct Bus {
     static inline uint32_t read(const uint8_t* mem, uint32_t a, uint32_t cyc) {
         if (((a >> 12) == 0xd) && g_ioMapped) return ioRead(a, cyc);
@@ -175,6 +173,9 @@ struct Bus {
     static inline bool plain(uint32_t a) { return a >= 2 && !((g_slowMap >> (a >> 12)) & 1); }
     static inline bool write(uint8_t* mem, uint32_t a, uint8_t v, uint32_t cyc) {
         if (plain(a)) {
+#ifdef C64_REF
+            refStore(cyc);
+#endif
             mem[a] = v;
             return false;
         }
@@ -182,6 +183,9 @@ struct Bus {
     }
     static inline bool writeRmw(uint8_t* mem, uint32_t a, uint32_t old, uint8_t v, uint32_t cyc) {
         if (plain(a)) {
+#ifdef C64_REF
+            refStore(cyc);
+#endif
             mem[a] = v;
             return false;
         }
@@ -216,6 +220,7 @@ static inline uint8_t vicRead(uint32_t a14) {
 void refWrite(uint32_t line, uint32_t cycle, uint32_t reg, uint8_t v);
 void refBank(uint32_t line, uint32_t cycle, uint8_t bank);
 void refLine(uint32_t line);
+void refMemory(uint32_t line, uint32_t cycle);
 void refCollision(uint32_t line, uint32_t cycle, uint32_t reg, uint8_t got);
 #endif
 

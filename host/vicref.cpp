@@ -303,6 +303,12 @@ void c64::refWrite(uint32_t line, uint32_t cycle, uint32_t reg, uint8_t v) {
     if (reg < 0x2f && reg != 0x1e && reg != 0x1f) s_reg[reg] = v;
 }
 
+void c64::refMemory(uint32_t line, uint32_t cycle) {
+    // The end of the frame is refLine(0)'s to process.
+    if (line == c64::c_linesPerFrame - 1 && cycle >= 63) cycle = 62;
+    advance(line, cycle);
+}
+
 void c64::refBank(uint32_t line, uint32_t cycle, uint8_t bank) {
     if (bank == s_bank) return;
     advance(line, cycle);

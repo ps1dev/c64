@@ -942,9 +942,12 @@ struct Translator {
         e.srl(T0, T2, 12);
         e.srlv(T1, T1, T0);
         if (known) {
+            // A store whose effective address is the CPU port ($00/$01) can
+            // remap the page this block runs from, so it must leave and refetch
+            // rather than write through the bus and resume the stale block.
             if (in.operand < 2 || in.operand > 0xff00) {
                 e.sltiu(T0, T2, 2);
-                e.or_(T1, T1, T0);
+                slowStub(e.bne(T0, ZERO));
             }
         } else {
             e.sltiu(T0, T2, 2);

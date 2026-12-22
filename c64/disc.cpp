@@ -61,6 +61,9 @@ psyqo::Coroutine<uint32_t> disc::load(psyqo::GPU&) {
         size += got;
     }
     PCclose(f);
+    // A read error (-1) leaves a partial program; too few bytes is only the
+    // load address. Match the CD path's bounds.
+    if (got < 0 || size < 3 || size > 65538) co_return 0;
     co_return uint32_t(size);
 }
 

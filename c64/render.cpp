@@ -182,7 +182,7 @@ void uploadSet(uint32_t set) {
 
 // The set holding the characters at addr, brought up to date with memory.
 uint32_t findSet(uint32_t addr) {
-    uint32_t best = 0, oldest = ~0u;
+    uint32_t best = c_sets, oldest = ~0u;
     for (uint32_t i = 0; i < c_sets; i++) {
         CharSet& s = s_sets[i];
         if (s.addr == addr) {
@@ -190,10 +190,19 @@ uint32_t findSet(uint32_t addr) {
             best = i;
             break;
         }
-        if (s.used < oldest) {
+        // A slot already drawn with this frame is referenced by an earlier
+        // strip; evicting it would re-upload under that strip.
+        if (s.used != c64::g_frame && s.used < oldest) {
             oldest = s.used;
             best = i;
         }
+    }
+    if (best == c_sets) {
+        // More than c_sets charsets in one frame. Draw the new row with slot 0
+        // rather than overwrite a referenced slot: the new row is wrong, the
+        // earlier rows stay right.
+        s_stats.dropped++;
+        return 0;
     }
     CharSet& s = s_sets[best];
     s.addr = addr;
@@ -288,13 +297,15 @@ inline bool sameShape(const uint32_t* a, const uint32_t* b) {
     return d == 0;
 }
 
+constexpr uint32_t c_noSlot = ~0u;
+
 uint32_t takeSlot(uint32_t& next, uint32_t base, uint32_t count) {
     for (uint32_t tries = 0; tries < count; tries++) {
         const uint32_t s = base + next;
         if (++next == count) next = 0;
         if (s_textures[s].used != c64::g_frame) return s;
     }
-    return base;
+    return c_noSlot;  // every slot in the pool is referenced by this frame
 }
 
 uint32_t findTexture(const SpriteSeg& g) {
@@ -307,12 +318,23 @@ uint32_t findTexture(const SpriteSeg& g) {
         slot = at;
         if (s_textures[slot].key != key ||
             (s_textures[slot].used == c64::g_frame && !sameShape(s_textures[slot].data, sh.data))) {
-            slot = at = takeSlot(s_nextSmall, 0, c_small);
+            const uint32_t s = takeSlot(s_nextSmall, 0, c_small);
+            if (s == c_noSlot) {
+                s_stats.dropped++;
+                return c_noSlot;
+            }
+            slot = at = s;
         }
     } else {
         slot = c_small;
         while (slot < c_small + c_big && !(s_textures[slot].key == key && sameShape(s_textures[slot].data, sh.data))) slot++;
-        if (slot == c_small + c_big) slot = takeSlot(s_nextBig, c_small, c_big);
+        if (slot == c_small + c_big) {
+            slot = takeSlot(s_nextBig, c_small, c_big);
+            if (slot == c_noSlot) {
+                s_stats.dropped++;
+                return c_noSlot;
+            }
+        }
     }
     Texture& t = s_textures[slot];
     if (t.key != key || !sameShape(t.data, sh.data)) {
@@ -511,6 +533,7 @@ uint16_t s_slotOf[c64::c_maxSpriteSegs];
 inline int32_t screenX(const SpriteSeg& g) { return g.x >= 480 ? (int32_t)g.x - 512 : g.x; }
 
 void drawSprite(uint32_t i) {
+    if (s_slotOf[i] == uint16_t(c_noSlot)) return;  // dropped: the texture pool was full
     const SpriteSeg& g = c64::g_sprites[i];
     uint32_t page, u, v;
     texturePlace(s_slotOf[i], page, u, v);

@@ -714,6 +714,9 @@ bool slowWrite(uint32_t a, uint8_t v, uint32_t cyc) {
                 case 0x9:
                 case 0xa:
                 case 0xb:
+#ifdef C64_REF
+                    refStore(cyc);
+#endif
                     g_color[a & 0x3ff] = v & 0x0f;
                     return false;
                 case 0xc:
@@ -731,9 +734,21 @@ bool slowWrite(uint32_t a, uint8_t v, uint32_t cyc) {
             }
         }
     }
+#ifdef C64_REF
+    refStore(cyc);
+#endif
     *ramAt(a) = v;
     return false;
 }
+
+#ifdef C64_REF
+void refStore(uint32_t cyc) {
+    // Only for writes inside the frame being drawn; one timed outside it (an
+    // idle loop's catch-up) would run the reference past its own frame.
+    if (now(cyc) - s_frameT0 >= c_linesPerFrame * c_cyclesPerLine) return;
+    refMemory(lineAt(cyc), rasterCycle(cyc));
+}
+#endif
 
 void reset(const Roms& roms) {
     s_roms = roms;
@@ -793,9 +808,6 @@ SpriteSeg g_sprites[c_maxSpriteSegs];
 uint32_t g_spriteCount;
 Shape g_shapes[c_maxShapes];
 uint32_t g_shapeCount;
-#ifdef C64_PROF
-uint32_t g_profRun, g_profCalls;
-#endif
 alignas(4) uint8_t g_rowCodes[25][40];
 uint8_t g_rowColors[25][40];
 
@@ -936,14 +948,7 @@ void runFrame() {
         int32_t budget = (int32_t)(cycleFor(e) - g_cpu.cycles);
         if (budget <= 0) budget = 1;
         if (!g_cpu.i && idle::run(g_cpu, budget, frameEnd - t)) continue;
-#ifdef C64_PROF
-        const uint16_t p0 = profTick();
-#endif
         const m6502::Stop why = g_core ? g_core(g_cpu, budget) : m6502::run<false, false, Bus>(g_cpu, budget);
-#ifdef C64_PROF
-        g_profRun += (uint16_t)(profTick() - p0);
-        g_profCalls++;
-#endif
         if (why == m6502::Stop::Trap || why == m6502::Stop::Illegal) {
             // JMP * or a branch to itself idles until the next event; an illegal
             // opcode jams the CPU the same way.

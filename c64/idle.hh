@@ -197,7 +197,8 @@ static void trial(m6502::State& st, uint32_t budget) {
                 [[fallthrough]];
             case 0x05:
             case 0x06:
-                if (!touch(ea)) break;
+                // The CPU port is for the core.
+                if (ea < 2 || !touch(ea)) break;
                 goto execute;
             case 0x14:
                 if (op != 0x94 && op != 0xb4) break;
@@ -205,7 +206,7 @@ static void trial(m6502::State& st, uint32_t budget) {
             case 0x15:
             case 0x16:
                 ea = (p1 + ((op & 0xdf) == 0x96 ? y : x)) & 0xff;
-                if (!touch(ea)) break;
+                if (ea < 2 || !touch(ea)) break;
                 goto execute;
             case 0x08:
                 next = pc + 1;
@@ -317,6 +318,8 @@ static void trial(m6502::State& st, uint32_t budget) {
         break;
 
     check : {
+        // resume() counts on the stack only being used as one.
+        if ((ea >> 8) == 1) goto refuse;
         // The VIC-II would see old values of what is written behind the clock.
         // Reading ROM is as good as RAM, it does not change.
         const bool writes = group == 1 ? what == 4 : group == 2 ? what != 5 : what == 4;

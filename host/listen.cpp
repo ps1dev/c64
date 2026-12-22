@@ -36,6 +36,7 @@ SOFTWARE.
 // description. The envelopes of the two have to agree exactly at the end of every
 // slice. The filter is in neither.
 
+#include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -192,14 +193,18 @@ double sample(const sid::Slice& s) {
 
 }  // namespace spu
 
-static void wav(const std::string& name, const std::vector<int16_t>& pcm) {
+static bool wav(const std::string& name, const std::vector<int16_t>& pcm) {
     FILE* f = fopen(name.c_str(), "wb");
-    if (!f) return;
+    if (!f) {
+        fprintf(stderr, "listen: cannot open %s: %s\n", name.c_str(), strerror(errno));
+        return false;
+    }
     const uint32_t bytes = pcm.size() * 2;
     const uint32_t head[11] = {0x46464952, 36 + bytes, 0x45564157, 0x20746d66, 16, 0x00010001, 44100, 88200, 0x00100002, 0x61746164, bytes};
-    fwrite(head, 1, 44, f);
-    fwrite(pcm.data(), 2, pcm.size(), f);
-    fclose(f);
+    bool ok = fwrite(head, 1, 44, f) == 44 && fwrite(pcm.data(), 2, pcm.size(), f) == pcm.size();
+    if (fclose(f) != 0) ok = false;
+    if (!ok) fprintf(stderr, "listen: writing %s failed\n", name.c_str());
+    return ok;
 }
 
 int main(int argc, char** argv) {
@@ -241,6 +246,7 @@ int main(int argc, char** argv) {
 
     std::vector<int16_t> a, b;
     double refSum = 0, due = 0;
+    uint8_t live[32] = {};
     uint32_t refCount = 0, checked = 0, wrong = 0, most = 0;
     const double c_perSample = 1022727.0 / 44100;
     for (uint32_t f = 1; f <= frames; f++) {
@@ -253,6 +259,7 @@ int main(int argc, char** argv) {
         for (uint32_t c = 0; c < 263 * 65; c++) {
             while (w < log.size() && log[w].cycle <= c) {
                 ref::write(log[w].reg, log[w].value);
+                live[log[w].reg] = log[w].value;
                 w++;
             }
             refSum += ref::cycle();
@@ -269,7 +276,15 @@ int main(int argc, char** argv) {
                 refCount = 0;
             }
         }
-        for (; w < log.size(); w++) ref::write(log[w].reg, log[w].value);
+        for (; w < log.size(); w++) {
+            ref::write(log[w].reg, log[w].value);
+            live[log[w].reg] = log[w].value;
+        }
+        // Writes that did not fit in the log, as sid::update() has them.
+        for (uint32_t r = 0; r < 25; r++) {
+            if (live[r] != sid::g_regs[r]) ref::write(r, sid::g_regs[r]);
+            live[r] = sid::g_regs[r];
+        }
         for (uint32_t n = 0; n < 3; n++) {
             checked++;
             if (sid::envelope(n) != ref::s_v[n].env) {
@@ -277,14 +292,14 @@ int main(int argc, char** argv) {
             }
         }
     }
-    wav(dir + "/ref.wav", a);
-    wav(dir + "/spu.wav", b);
+    const bool wrote = wav(dir + "/ref.wav", a) & wav(dir + "/spu.wav", b);
     printf("%u envelope levels compared, %u differ; at most %u SID writes a frame\n", checked, wrong, most);
-    return wrong != 0;
+    return wrong != 0 || !wrote;
 }
 
 // The reference picture's hooks, unused here.
 void c64::refWrite(uint32_t, uint32_t, uint32_t, uint8_t) {}
 void c64::refBank(uint32_t, uint32_t, uint8_t) {}
 void c64::refLine(uint32_t) {}
+void c64::refMemory(uint32_t, uint32_t) {}
 void c64::refCollision(uint32_t, uint32_t, uint32_t, uint8_t) {}
