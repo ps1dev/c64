@@ -110,9 +110,10 @@ void openUpload(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
     s_stats.uploads++;
 }
 
-// Whether an upload of this many words is sure to fit. Half of one would have the
-// GPU take what follows it for the rest.
-inline bool room(uint32_t words) { return s_at + words + words / 4 + c_nodeWords * 2 < s_end; }
+// Whether an upload of this many words is sure to fit, with what a full screen
+// takes after it. Half of one would have the GPU take what follows it for the rest.
+constexpr uint32_t c_drawWords = 5 * 1024;
+inline bool room(uint32_t words) { return s_at + words + words / 4 + c_drawWords < s_end; }
 
 void rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t color) {
     uint32_t* p = emit(3);
@@ -445,6 +446,19 @@ void findStrips() {
     }
 }
 
+// What the inner loop of drawStrip looks up for every character, in the
+// scratchpad.
+struct Lookup {
+    uint32_t look[16];
+    uint8_t blank[256];
+};
+#ifdef C64_REF
+Lookup s_lookup;
+#else
+__attribute__((section(".scratchpad"))) Lookup s_lookup;
+#endif
+uint32_t s_blankOf;  // the set whose blank[] it holds
+
 // Characters [from, to) of a strip. With `front`, only the pixels a sprite
 // behind the graphics does not cover.
 void drawStrip(const Strip& t, uint32_t from, uint32_t to, bool front) {
@@ -477,7 +491,6 @@ void drawStrip(const Strip& t, uint32_t from, uint32_t to, bool front) {
         }
         return;
     }
-    const uint8_t* const blank = s_sets[t.set[0]].blank;
     setPage(setPageWord(t.set[0]));
     const uint32_t v = setV(t.set[0]) + t.rc;
     if (t.mode == Strip::Extended) {
@@ -489,7 +502,12 @@ void drawStrip(const Strip& t, uint32_t from, uint32_t to, bool front) {
     }
     // Most of a frame goes through here, so everything that depends on the colour
     // is worked out once, and the primitives are written without emit().
-    uint32_t look[16];
+    if (s_blankOf != t.set[0]) {
+        s_blankOf = t.set[0];
+        __builtin_memcpy(s_lookup.blank, s_sets[t.set[0]].blank, 256);
+    }
+    const uint8_t* const blank = s_lookup.blank;
+    uint32_t* const look = s_lookup.look;
     const uint32_t multi = front ? clutFront(t.bg[2], 0) : clut3(t.bg[1], t.bg[2], 0);
     for (uint32_t c = 0; c < 16; c++) {
         if (t.mode != Strip::Multi) {
@@ -510,9 +528,8 @@ void drawStrip(const Strip& t, uint32_t from, uint32_t to, bool front) {
     const uint32_t command = t.lines == 8 ? 0x75808080 : 0x65808080;
     uint32_t* p = s_at;
     uint32_t* full = p + c_nodeWords - words;
-    for (uint32_t i = from; i < to; i++, xy += 8) {
-        const uint32_t code = codes[i];
-        if (blank[code]) continue;
+    auto put = [&](uint32_t code, uint32_t color) {
+        if (blank[code]) return;
         if (p > full) {
             s_at = p;
             closeNode();
@@ -521,9 +538,25 @@ void drawStrip(const Strip& t, uint32_t from, uint32_t to, bool front) {
         }
         p[0] = command;
         p[1] = xy;
-        p[2] = look[colors[i]] | ((code & 0xe0) << 6) | ((code & 31) << 3);
+        p[2] = look[color] | ((code & 0xe0) << 6) | ((code & 31) << 3);
         if (words == 4) p[3] = wh;
         p += words;
+    };
+    if (from == 0 && to == 40) {
+        // Four at a time, and most of the sky is one blank character.
+        const uint32_t* const code4 = reinterpret_cast<const uint32_t*>(codes);
+        const uint32_t* const color4 = reinterpret_cast<const uint32_t*>(colors);
+        for (uint32_t i = 0; i < 10; i++) {
+            uint32_t k = code4[i];
+            if (blank[k & 255] && k == (k & 255) * 0x01010101) {
+                xy += 32;
+                continue;
+            }
+            uint32_t c = color4[i];
+            for (uint32_t n = 0; n < 4; n++, k >>= 8, c >>= 8, xy += 8) put(k & 255, c & 255);
+        }
+    } else {
+        for (uint32_t i = from; i < to; i++, xy += 8) put(codes[i], colors[i]);
     }
     s_at = p;
 }
@@ -611,6 +644,7 @@ void drawIdleParts(const c64::Span& s, uint32_t a, uint32_t b) {
 void build() {
     // Textures first.
     findStrips();
+    s_blankOf = c_sets;
     for (uint32_t i = 0; i < s_stripCount; i++) {
         Strip& t = s_strips[i];
         if (t.mode & 2) {

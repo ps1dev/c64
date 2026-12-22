@@ -86,6 +86,10 @@ struct OutStats {
     uint32_t starved, skipped;
 };
 const OutStats& outStats();
+#ifdef C64_SAMPLE
+void sampled(bool keep);  // after each frame: keep this frame's samples if it was slow
+void printSamples();      // dump the kept slow-frame samples with the report
+#endif
 #endif
 
 }  // namespace sid

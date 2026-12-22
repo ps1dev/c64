@@ -173,6 +173,12 @@ void run(uint32_t n, uint32_t cycles) {
         if (++v.divider >= divisor) {
             v.divider = 0;
             v.env--;
+        } else if (cycles >= period) {
+            // The periods that only count, except the last before a step.
+            uint32_t idle = divisor - 1 - v.divider;
+            if (cycles < idle * period) idle = cycles / period;
+            v.divider += idle;
+            cycles -= idle * period;
         }
     }
 }
@@ -250,20 +256,22 @@ void reset() {
 uint32_t envelope(uint32_t n) { return s_voice[n].env; }
 
 void update(Slice out[c_slices]) {
-    uint32_t at = 0, w = 0;
-    auto advance = [&at](uint32_t to) {
-        if (to <= at) return;
-        for (uint32_t n = 0; n < 3; n++) run(n, to - at);
-        at = to;
+    uint32_t at[3] = {}, w = 0;
+    auto advance = [&at](uint32_t n, uint32_t to) {
+        if (to <= at[n]) return;
+        run(n, to - at[n]);
+        at[n] = to;
     };
     for (uint32_t i = 0; i < c_slices; i++) {
         const uint32_t end = c_cyclesPerFrame * (i + 1) / c_slices;
         while (w < g_writeCount && g_writes[w].cycle < end) {
-            advance(g_writes[w].cycle);
-            apply(g_writes[w].reg, g_writes[w].value);
+            // Only a voice's last three registers mean anything to its envelope.
+            const uint32_t reg = g_writes[w].reg;
+            if (reg < 21 && reg % 7 >= 4) advance(reg / 7, g_writes[w].cycle);
+            apply(reg, g_writes[w].value);
             w++;
         }
-        advance(end);
+        for (uint32_t n = 0; n < 3; n++) advance(n, end);
         if (i == c_slices - 1) {
             // Writes that slipped past the end of the frame, or past the log.
             for (; w < g_writeCount; w++) apply(g_writes[w].reg, g_writes[w].value);

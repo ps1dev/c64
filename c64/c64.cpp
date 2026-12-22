@@ -506,6 +506,19 @@ void ciaWrite(Cia& c, uint32_t r, uint8_t v, uint32_t cyc) {
     }
 }
 
+}  // namespace
+}  // namespace c64
+
+uint8_t idle::portRead(uint32_t reg) { return c64::ciaRead(c64::s_cia1, reg, 0, true); }
+void idle::portWrite(uint32_t reg, uint8_t v) { c64::ciaWrite(c64::s_cia1, reg, v, 0); }
+uint32_t idle::ports() {
+    const c64::Cia& c = c64::s_cia1;
+    return c.pra | c.prb << 8 | c.ddra << 16 | (uint32_t)c.ddrb << 24;
+}
+
+namespace c64 {
+namespace {
+
 inline uint32_t rasterCompare() { return g_vic[0x12] | ((g_vic[0x11] & 0x80) << 1); }
 
 void rebank() {
@@ -809,7 +822,7 @@ uint32_t g_spriteCount;
 Shape g_shapes[c_maxShapes];
 uint32_t g_shapeCount;
 alignas(4) uint8_t g_rowCodes[25][40];
-uint8_t g_rowColors[25][40];
+alignas(4) uint8_t g_rowColors[25][40];
 
 namespace {
 
@@ -841,6 +854,16 @@ uint32_t ciaNextIrq(const Cia& c, uint32_t never) {
         if ((int32_t)(u - t) < 0) t = u;
     }
     return t;
+}
+
+// The machine time of the next interrupt in this frame, as things stand.
+uint32_t nextIrq(uint32_t frameEnd) {
+    uint32_t t = frameEnd;
+    if ((g_vic[0x1a] & 1) && rasterCompare() >= s_nextLine) {
+        const uint32_t r = s_frameT0 + rasterCompare() * c_cyclesPerLine;
+        if ((int32_t)(r - t) < 0) t = r;
+    }
+    return ciaNextIrq(s_cia1, t);
 }
 
 bool isBadLine(uint32_t line) {
@@ -947,7 +970,7 @@ void runFrame() {
         e = ciaNextIrq(s_cia2, e);
         int32_t budget = (int32_t)(cycleFor(e) - g_cpu.cycles);
         if (budget <= 0) budget = 1;
-        if (!g_cpu.i && idle::run(g_cpu, budget, frameEnd - t)) continue;
+        if (!g_cpu.i && idle::run(g_cpu, budget, nextIrq(frameEnd) - t)) continue;
         const m6502::Stop why = g_core ? g_core(g_cpu, budget) : m6502::run<false, false, Bus>(g_cpu, budget);
         if (why == m6502::Stop::Trap || why == m6502::Stop::Illegal) {
             // JMP * or a branch to itself idles until the next event; an illegal
@@ -957,6 +980,7 @@ void runFrame() {
             if ((int32_t)(target - g_cpu.cycles) > 0) g_cpu.cycles = target;
         }
     }
+    idle::endFrame(g_cpu);
     spritesTo(0xff, c_linesPerFrame);
     if (s_collideUsed) {
         s_collideUsed--;

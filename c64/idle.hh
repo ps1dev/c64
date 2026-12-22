@@ -44,7 +44,7 @@ SOFTWARE.
 
 namespace idle {
 
-static constexpr uint32_t c_worthwhile = 6000;
+static constexpr uint32_t c_worthwhile = 3000;
 static constexpr uint32_t c_maxSteps = 512, c_maxBytes = 96, c_maxWords = 192, c_maxTrip = 1200;
 
 enum Phase : uint8_t {
@@ -70,6 +70,26 @@ static uint32_t s_wordValue[c_maxWords];
 static uint32_t s_seenByte[2048], s_seenWord[512];
 
 static uint32_t s_trialFrame, s_trialCount;  // the frame of the last trial, and how many it has had
+
+// The first four registers of CIA 1 are ports, which a loop may write and read
+// as long as it leaves them as they were. What they read only changes with the
+// joysticks and keys, between two frames. c64.cpp has these three.
+static uint8_t portRead(uint32_t reg);
+static void portWrite(uint32_t reg, uint8_t v);
+static uint32_t ports();
+static bool s_usesPorts;
+static uint32_t s_headPorts;
+
+struct Inputs {
+    uint32_t keys[2], joys;
+    bool operator==(const Inputs& o) const { return keys[0] == o.keys[0] && keys[1] == o.keys[1] && joys == o.joys; }
+};
+static Inputs s_inputs;
+
+static Inputs inputs() {
+    const uint32_t* const keys = reinterpret_cast<const uint32_t*>(c64::g_keys);
+    return {{keys[0], keys[1]}, c64::g_joy[0] | (uint32_t)c64::g_joy[1] << 8};
+}
 
 static c64::IdleStats s_counts;
 
@@ -133,6 +153,9 @@ static void trial(m6502::State& st, uint32_t budget) {
     if (s_phase == None) {
         clearSets();
         s_head = st;
+        s_usesPorts = false;
+        s_headPorts = ports();
+        s_inputs = inputs();
         s_steps = 0;
         s_phase = Trial;
         s_counts.trials++;
@@ -142,6 +165,7 @@ static void trial(m6502::State& st, uint32_t budget) {
     const uint32_t start = st.cycles - s_head.cycles, end = start + budget;
     uint32_t trip = start, pc = st.pc, a = st.a, x = st.x, y = st.y, s = st.s, c = st.c, v = st.v, n = st.n, nz = st.nz;
     bool good = !st.d, found = false;
+    uint8_t port = 0;
     while (good && trip < end) {
         const uint32_t op = mem[pc], p1 = mem[(pc + 1) & 0xffff];
         if (s_steps == c_maxSteps || trip > c_maxTrip || pc > 0xfffc || !touchCode(pc >> 2) || !touchCode((pc + 2) >> 2)) {
@@ -150,6 +174,7 @@ static void trial(m6502::State& st, uint32_t budget) {
         }
         uint32_t cycles = m6502::c_cycles[op], next = pc + 2, ea = p1;
         const uint32_t group = op & 3, what = op >> 5;
+        bool io = false;
         // Where the operand is. 0x10000 stands for the accumulator.
         switch (op & 0x1f) {
             case 0x00:
@@ -323,6 +348,13 @@ static void trial(m6502::State& st, uint32_t budget) {
         // The VIC-II would see old values of what is written behind the clock.
         // Reading ROM is as good as RAM, it does not change.
         const bool writes = group == 1 ? what == 4 : group == 2 ? what != 5 : what == 4;
+        if ((ea & 0xfffc) == 0xdc00 && c64::g_ioMapped) {
+            // Not for an instruction that both reads and writes.
+            if (group == 2 && what != 4 && what != 5) goto refuse;
+            io = s_usesPorts = true;
+            if (!writes) port = portRead(ea & 3);
+            goto execute;
+        }
         if (ea < 2 || ((slow >> (ea >> 12)) & 1)) {
             if (writes || ea < 0xa000 || (ea >> 12) == 0xd) goto refuse;
         }
@@ -331,9 +363,10 @@ static void trial(m6502::State& st, uint32_t budget) {
         if (writes && st.codeBits && ((st.codeBits[ea >> 3] >> (ea & 7)) & 1)) goto refuse;
         if (!touch(ea)) goto refuse;
     }
-    execute:
+    execute: {
+        uint8_t* const at = io ? &port : mem + ea;
         if (group == 1) {
-            const uint32_t m = mem[ea];
+            const uint32_t m = *at;
             switch (what) {
                 case 0:
                     a = n = nz = a | m;
@@ -352,7 +385,7 @@ static void trial(m6502::State& st, uint32_t budget) {
                     break;
                 }
                 case 4:
-                    mem[ea] = a;
+                    *at = a;
                     break;
                 case 5:
                     a = n = nz = m;
@@ -371,11 +404,11 @@ static void trial(m6502::State& st, uint32_t budget) {
             }
         } else if (group == 2) {
             if (what == 4) {
-                mem[ea] = x;
+                *at = x;
             } else if (what == 5) {
-                x = n = nz = mem[ea];
+                x = n = nz = *at;
             } else {
-                uint32_t m = ea == 0x10000 ? a : mem[ea];
+                uint32_t m = ea == 0x10000 ? a : *at;
                 const uint32_t old = c;
                 switch (what) {
                     case 0:
@@ -405,11 +438,11 @@ static void trial(m6502::State& st, uint32_t budget) {
                 if (ea == 0x10000) {
                     a = n;
                 } else {
-                    mem[ea] = n;
+                    *at = n;
                 }
             }
         } else {
-            const uint32_t m = mem[ea];
+            const uint32_t m = *at;
             switch (what) {
                 case 1:
                     v = (m >> 6) & 1;
@@ -417,7 +450,7 @@ static void trial(m6502::State& st, uint32_t budget) {
                     nz = a & m;
                     break;
                 case 4:
-                    mem[ea] = y;
+                    *at = y;
                     break;
                 case 5:
                     y = n = nz = m;
@@ -431,12 +464,15 @@ static void trial(m6502::State& st, uint32_t budget) {
                 }
             }
         }
+        if (io && (what == 4)) portWrite(ea & 3, port);
+    }
     done:
         s_offset[s_steps++] = trip;
         trip += cycles;
         pc = next;
         if (pc == head && a == s_head.a && x == s_head.x && y == s_head.y && s == s_head.s && c == s_head.c && v == s_head.v &&
-            ((n ^ s_head.n) & 0x80) == 0 && (nz == 0) == (s_head.nz == 0) && sameBytes()) {
+            ((n ^ s_head.n) & 0x80) == 0 && (nz == 0) == (s_head.nz == 0) && sameBytes() &&
+            (!s_usesPorts || ports() == s_headPorts)) {
             found = true;
             break;
         }
@@ -508,12 +544,14 @@ static void leave(m6502::State& st) {
     settle(st);
     for (uint32_t i = 0; i < s_byteCount; i++) s_byteValue[i] = c64::g_view[s_byte[i]];
     for (uint32_t i = 0; i < s_wordCount; i++) s_wordValue[i] = codeWord(s_word[i]);
+    s_headPorts = ports();
     s_head = st;
     s_phase = Away;
 }
 
 static bool resume(const m6502::State& st) {
     if (!sameRegisters(st, s_head)) return false;
+    if (s_usesPorts && (ports() != s_headPorts || !(inputs() == s_inputs))) return false;
     for (uint32_t i = 0; i < s_byteCount; i++) {
         const uint32_t a = s_byte[i];
         if (c64::g_view[a] == s_byteValue[i]) continue;
@@ -530,17 +568,24 @@ static bool resume(const m6502::State& st) {
     return true;
 }
 
+// The joysticks and keys may change before the next frame.
+static void endFrame(m6502::State& st) {
+    if (s_usesPorts && s_phase == Known) settle(st);
+}
+
 // Called instead of the core when interrupts are on. False when the core has to
-// run after all. left is how much of the frame there is still to go.
-static bool run(m6502::State& st, uint32_t budget, uint32_t left) {
+// run after all. quiet is the time until an interrupt is due.
+static bool run(m6502::State& st, uint32_t budget, uint32_t quiet) {
     if (s_phase == Away) {
         if (!resume(st)) forget();
     }
+    if (s_usesPorts && s_phase != None && !(inputs() == s_inputs)) forget();
     if (s_phase == None) {
         if (!s_enabled) return false;
         if (s_wait) return false;
-        // Watching a trip costs about what running this many cycles does.
-        if (left < c_worthwhile || (s_trialFrame == c64::g_frame && s_trialCount >= 2)) return false;
+        // Watching a trip costs about what running this many cycles does, and what
+        // it finds is often of no use after an interrupt.
+        if (quiet < c_worthwhile || (s_trialFrame == c64::g_frame && s_trialCount >= 2)) return false;
         if (s_trialFrame != c64::g_frame) s_trialCount = 0;
         s_trialFrame = c64::g_frame;
         s_trialCount++;
