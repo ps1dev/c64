@@ -53,6 +53,11 @@ SOFTWARE.
 #include "prg.h"
 #endif
 
+// Frames between two timing reports. Printing one takes longer than a frame.
+#ifndef C64_REPORT
+#define C64_REPORT 300
+#endif
+
 namespace {
 
 class C64App final : public psyqo::Application {
@@ -310,7 +315,8 @@ void C64Scene::frame() {
     s_frames++;
     const uint32_t vs = g.getFrameCount();
     s_vsyncs += vs - s_lastVsync;
-    if (vs - s_lastVsync > 1) s_late++;
+    // The first frame after a report pays for the printing.
+    if (vs - s_lastVsync > 1 && s_frames > 1) s_late++;
     s_lastVsync = vs;
 
     if (!s_reportedReady && screenHas("READY.")) {
@@ -335,7 +341,7 @@ void C64Scene::frame() {
         dumpScreen();
     }
 #endif
-    if (s_frames == 300) {
+    if (s_frames == C64_REPORT) {
         const uint32_t avgEmuUs = s_sumEmu * 6356 / 100 / s_frames;
         const uint32_t avgBuildUs = s_sumBuild * 6356 / 100 / s_frames;
         const uint32_t avgTotUs = s_sumTotal * 6356 / 100 / s_frames;
