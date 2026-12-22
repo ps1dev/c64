@@ -26,6 +26,8 @@ SOFTWARE.
 
 #include "c64.hh"
 
+#include "sid.hh"
+
 namespace c64 {
 
 uint8_t g_view[65536];
@@ -57,7 +59,6 @@ bool s_denFrame;
 uint32_t s_frameT0;   // machine cycle at which the current frame's line 0 starts
 uint32_t s_nextLine;  // first line whose start has not been processed yet
 int32_t s_row;        // text row latched at the last bad line
-uint8_t s_sid[32];
 uint32_t s_lfsr = 0x7ffff8;
 bool s_nmiLine;
 
@@ -681,7 +682,7 @@ bool slowWrite(uint32_t a, uint8_t v, uint32_t cyc) {
                 case 0x5:
                 case 0x6:
                 case 0x7:
-                    s_sid[a & 0x1f] = v;
+                    sid::write(now(cyc) - s_frameT0, a & 0x1f, v);
                     return false;
                 case 0x8:
                 case 0x9:
@@ -750,6 +751,7 @@ void reset(const Roms& roms) {
     for (uint32_t i = 0; i < 256; i++) s_steal[i] = stealFor(i);
     s_collision[0] = s_collision[1] = 0;
     s_collideUsed = 0;
+    sid::reset();
     g_spriteCount = g_shapeCount = 0;
     __builtin_memset(g_joy, 0, sizeof(g_joy));
     s_nmiLine = false;
