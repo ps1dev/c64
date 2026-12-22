@@ -24,13 +24,16 @@ SOFTWARE.
 
 */
 
-// Runs the machine on the host with the reference renderer beside it.
+// Runs the machine on the host and compares the picture c64/render.cpp makes with
+// the reference one, every frame.
 //
-//   run <prg> [-e entry] [-f frames] [-j frame:joy2]... [-d frame]... [-o dir] [-H]
+//   run <prg> [-e entry] [-f frames] [-j frame:joy2]... [-d frame]... [-D] [-o dir] [-H]
 //
 // The program is started with RUN once READY. is up, or at -e's address. Frames
 // count from that point. -j holds the port 2 joystick bits (hex) from a frame on.
-// -d writes a frame as <dir>/ref-<frame>.ppm, -H prints a hash of every frame.
+// -d writes a frame as <dir>/<frame>.ppm: what the PlayStation draws, then the
+// reference, then where they differ. -D does that for the first few frames that
+// differ. -H prints a hash of every reference picture.
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -42,6 +45,8 @@ SOFTWARE.
 
 #include "../c64/c64.hh"
 #include "../c64/palette.hh"
+#include "../c64/render.hh"
+#include "psyqo/gpu.hh"
 #include "vicref.hh"
 
 static uint8_t s_basic[8192], s_kernal[8192], s_chargen[4096], s_prg[65538];
@@ -68,15 +73,22 @@ static bool ready() {
     return false;
 }
 
-static void dump(const std::string& name) {
+static constexpr uint32_t c_w = vicref::c_width, c_h = vicref::c_height;
+
+static void dump(const std::string& name, const uint8_t* mine) {
     FILE* f = fopen(name.c_str(), "wb");
     if (!f) return;
-    fprintf(f, "P6\n%u %u\n255\n", vicref::c_width, vicref::c_height);
-    const uint8_t* p = vicref::picture();
-    for (uint32_t i = 0; i < vicref::c_width * vicref::c_height; i++) {
-        const uint32_t c = c64::bgr15(c64::c_palette[p[i]]);
-        const uint8_t rgb[3] = {uint8_t((c & 31) << 3), uint8_t(((c >> 5) & 31) << 3), uint8_t(((c >> 10) & 31) << 3)};
-        fwrite(rgb, 1, 3, f);
+    fprintf(f, "P6\n%u %u\n255\n", c_w * 3, c_h);
+    const uint8_t* ref = vicref::picture();
+    for (uint32_t y = 0; y < c_h; y++) {
+        for (uint32_t x = 0; x < c_w * 3; x++) {
+            const uint32_t at = y * c_w + x % c_w;
+            uint32_t rgb = c64::c_palette[(x < c_w ? mine : ref)[at] & 15];
+            if (x >= c_w * 2) rgb = mine[at] != ref[at] ? 0xff00ff : (rgb >> 2) & 0x3f3f3f;
+            fputc(rgb >> 16, f);
+            fputc(rgb >> 8, f);
+            fputc(rgb, f);
+        }
     }
     fclose(f);
 }
@@ -88,10 +100,13 @@ int main(int argc, char** argv) {
     std::set<uint32_t> dumps;
     std::string dir = ".";
     bool hashes = false;
+    uint32_t dumpDiffs = 0;
     for (int i = 2; i < argc; i++) {
         const std::string a = argv[i];
         if (a == "-H") {
             hashes = true;
+        } else if (a == "-D") {
+            dumpDiffs = 6;
         } else if (i + 1 < argc) {
             const char* v = argv[++i];
             if (a == "-e") entry = strtoul(v, nullptr, 16);
@@ -123,12 +138,32 @@ int main(int argc, char** argv) {
         c64::typeKeys("RUN\r");
     }
     printf("started at frame %u\n", boot);
+    static psyqo::GPU gpu;
+    static uint8_t mine[c_w * c_h];
+    render::init(gpu, s_chargen);
+    uint32_t differ = 0, worst = 0, worstFrame = 0;
     for (uint32_t f = 1; f <= frames; f++) {
         if (joy.count(f)) c64::g_joy[1] = joy[f];
         c64::runFrame();
         // The reference finishes a frame when the next one's first line starts,
         // so what it holds now is the frame before.
-        if (dumps.count(f - 1)) dump(dir + "/ref-" + std::to_string(f - 1) + ".ppm");
+        if (f > 1) {
+            uint32_t n = 0;
+            for (uint32_t i = 0; i < c_w * c_h; i++) n += mine[i] != vicref::picture()[i];
+            if (n) differ++;
+            if (n > worst) {
+                worst = n;
+                worstFrame = f - 1;
+            }
+            const bool want = n && dumpDiffs;
+            if (want) {
+                dumpDiffs--;
+                printf("frame %u: %u pixels differ\n", f - 1, n);
+            }
+            if (want || dumps.count(f - 1)) dump(dir + "/" + std::to_string(f - 1) + ".ppm", mine);
+        }
+        render::frame(gpu);
+        gpu.picture(mine);
         if (hashes && f > 1) {
             uint32_t h = 2166136261u;
             const uint8_t* p = vicref::picture();
@@ -136,6 +171,8 @@ int main(int argc, char** argv) {
             printf("H %u %08x\n", f - 1, h);
         }
     }
+    printf("%u pictures compared, %u differ, worst frame %u by %u pixels, %u primitives dropped\n", frames - 1, differ,
+           worstFrame, worst, render::stats().dropped);
     printf("%u frames, irqs %u, undocumented opcodes %u, $D01E reads %u, answered differently %u\n", frames,
            c64::stats().irqs, c64::stats().illegal, vicref::s_collisionReads, vicref::s_collisionDiffs);
     return 0;

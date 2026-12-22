@@ -80,7 +80,8 @@ constexpr bool c_hasIo = JBus::hasIo;
 constexpr bool c_hasColor = JBus::hasColor;
 
 // Pinned guest state while translated code runs. Everything in caller-saved
-// registers is safe because translated code never calls out.
+// registers is safe because translated code only calls out through the two
+// thunks below, which keep it.
 enum Reg {
     ZERO = 0,
     AT = 1,
@@ -124,9 +125,11 @@ constexpr int rP = A0;    // 0x30 | D << 3 | I << 2: the P bits that are neither
 constexpr int rBITS = T8; // code bitmap; byte 8192 is "any code in page 1"
 constexpr int rTAB = T9;  // block table
 
-// EXIT_SLOW leaves before an instruction the translation cannot do (I/O, a
-// write outside plain RAM) so the interpreter runs just that one. EXIT_IRQ
-// leaves after something that cleared I, for the caller to check its line.
+// EXIT_SLOW leaves before an instruction the translation cannot do (a
+// read-modify-write on I/O, a bank change) so the interpreter runs just that
+// one. EXIT_IRQ leaves after something that cleared I, for the caller to check
+// its line. EXIT_WRITE leaves after a write through the bus that asked to end
+// the run or hit translated code.
 enum ExitReason : uint32_t {
     EXIT_CHAIN = 0,
     EXIT_BUDGET = 1,
@@ -135,6 +138,7 @@ enum ExitReason : uint32_t {
     EXIT_TRAP = 4,
     EXIT_SLOW = 5,
     EXIT_IRQ = 6,
+    EXIT_WRITE = 7,
 };
 
 constexpr uint32_t c_threshold = 2;
@@ -182,6 +186,23 @@ uint32_t s_numBlocks;
 typedef void (*EnterFn)(void* code, State* st);
 EnterFn s_enter;
 uint32_t* s_exitCommon;
+uint32_t* s_readThunk;
+uint32_t* s_writeThunk;
+
+// The bus, called from translated code. left is what remains of the budget
+// after the instruction.
+uint32_t s_limit;  // the cycle count at which the budget runs out
+State* s_state;
+uint32_t busRead(uint32_t a, uint32_t left) { return JBus::read(s_state->mem, a, s_limit - left); }
+uint32_t busWrite(uint32_t a, uint32_t left, uint32_t v) {
+    State& st = *s_state;
+    uint32_t stop = SBus::write(st.mem, a, v, s_limit - left);
+    if (JBus::smcVisible(a) && ((st.codeBits[a >> 3] >> (a & 7)) & 1)) {
+        st.dirty = a + 1;
+        stop = 1;
+    }
+    return stop;
+}
 
 m6502jit::Stats s_stats;
 
@@ -464,6 +485,10 @@ struct Emitter {
         emit(Enc::j((uint32_t)addr), 0);
         nop();
     }
+    void jal(const void* addr) {
+        emit(Enc::jal((uint32_t)addr), 0);
+        nop();
+    }
     void jr(int s) {
         emit(Enc::jr(g(s)), m(s));
         nop();
@@ -607,6 +632,36 @@ void emitTrampolines() {
     e.addiu(SP, SP, 48);
     e.jr(RA);
 
+    // Thunks to the bus: T2 = address, T1 = budget left, T0 = value written.
+    // The result is in V0.
+    auto thunk = [&e](uint32_t fn) {
+        uint32_t* const at = &s_arena[e.here()];
+        e.addiu(SP, SP, -40);
+        e.sw(RA, 36, SP);
+        e.sw(rV, 32, SP);
+        e.sw(rP, 28, SP);
+        e.sw(rST, 24, SP);
+        e.sw(rBITS, 20, SP);
+        e.sw(rTAB, 16, SP);
+        e.move(A0, T2);
+        e.move(A1, T1);
+        e.move(A2, T0);
+        e.jal((const void*)fn);
+        e.lw(RA, 36, SP);
+        e.lw(rV, 32, SP);
+        e.lw(rP, 28, SP);
+        e.lw(rST, 24, SP);
+        e.lw(rBITS, 20, SP);
+        e.lw(rTAB, 16, SP);
+        e.addiu(SP, SP, 40);
+        e.jr(RA);
+        return at;
+    };
+    if (c_hasIo) {
+        s_readThunk = thunk((uint32_t)busRead);
+        s_writeThunk = thunk((uint32_t)busWrite);
+    }
+
     s_arenaBase = (e.pos + 3) & ~3u;
     s_arenaUsed = s_arenaBase;
 }
@@ -620,7 +675,7 @@ struct Insn {
     uint8_t op, len;
 };
 
-enum StubKind : uint8_t { ST_SIDE, ST_SMC_CONST, ST_SMC_DYN, ST_SMC_STACK, ST_SLOW, ST_IRQ, ST_COLOR_R, ST_COLOR_W };
+enum StubKind : uint8_t { ST_SIDE, ST_SMC_CONST, ST_SMC_DYN, ST_SMC_STACK, ST_SLOW, ST_IRQ, ST_BUS_R, ST_BUS_W, ST_WRITE };
 
 struct Stub {
     uint32_t branchAt;
@@ -630,12 +685,17 @@ struct Stub {
     uint8_t kind;
     bool trap;
     uint32_t ea;
-    // ST_COLOR_R/W: the register loaded or stored, whether the read is (zp),Y
-    // and owes the page-cross penalty, and where the block continues.
+    // ST_BUS_R/W: the register loaded or stored, how the page-cross penalty of
+    // a read is found, the cycles after this instruction, and where the block
+    // continues. ea is the address when it is constant.
     int8_t reg;
-    bool indy;
+    uint8_t penalty;
+    uint8_t insn;
+    int32_t after;
     uint32_t resume;
 };
+
+enum : uint8_t { PEN_NONE, PEN_INDY, PEN_INDEXED };
 
 struct Translator {
     Emitter e;
@@ -739,7 +799,9 @@ struct Translator {
         s.trap = false;
         s.ea = 0;
         s.reg = -1;
-        s.indy = false;
+        s.penalty = PEN_NONE;
+        s.after = suffix[cur];
+        s.insn = cur;
         s.resume = 0;
         return s;
     }
@@ -753,15 +815,15 @@ struct Translator {
         addStub(b, ST_SLOW, ins[cur].pc, suffix[cur] + c_cycles[ins[cur].op]);
     }
 
-    // The effective address in T2 may be I/O: leave before reading it. With
-    // dst given, a colour RAM read is done out of line instead; the caller sets
-    // the returned stub's resume once the load is emitted.
+    // The effective address in T2 may be I/O. With dst given the read then goes
+    // through the bus out of line, and the caller sets the returned stub's
+    // resume once the load is emitted. Without, leave before it.
     Stub* ioCheck(int dst = -1) {
         e.srl(T0, T2, 12);
         e.xori(T0, T0, 0xd);
         uint32_t b = e.beq(T0, ZERO);
-        if (c_hasColor && dst >= 0) {
-            Stub& s = addStub(b, ST_COLOR_R, ins[cur].pc, suffix[cur] + c_cycles[ins[cur].op]);
+        if (dst >= 0) {
+            Stub& s = addStub(b, ST_BUS_R, ins[cur].pc, 0);
             s.reg = dst;
             return &s;
         }
@@ -769,9 +831,16 @@ struct Translator {
         return nullptr;
     }
 
-    // The effective address in T2 may not be plain RAM: leave before writing.
-    // With val given, a colour RAM store is done out of line instead, as for
-    // ioCheck.
+    // A one-bit-per-4K-page map of where a write has to go through the bus.
+    void loadSlowMap(int dst) {
+        const uint32_t map = (uint32_t)JBus::slowMap();
+        e.lui(AT, (map + 0x8000) >> 16);
+        e.lw(dst, (int16_t)(map & 0xffff), AT);
+    }
+
+    // The effective address in T2 may not be plain RAM. With val given the
+    // store then goes through the bus out of line, as for ioCheck. Without,
+    // leave before it.
     Stub* writeCheck(int val = -1) {
         const Insn& in = ins[cur];
         const uint8_t mode = s_mode[in.op];
@@ -783,17 +852,22 @@ struct Translator {
         if ((mode == M_ABSX || mode == M_ABSY) && !anyInRange(in.operand, [](uint32_t a) { return !JBus::direct(a); })) {
             return nullptr;
         }
-        // Slow regions $A000-$BFFF and $D000-$FFFF as a 16-bit mask over the
-        // top nibble, plus $00/$01.
+        loadSlowMap(T1);
         e.srl(T0, T2, 12);
-        e.ori(T1, ZERO, 0xec00);
         e.srlv(T1, T1, T0);
-        e.sltiu(T0, T2, 2);
-        e.or_(T1, T1, T0);
+        if (mode == M_ABSX || mode == M_ABSY) {
+            if (in.operand < 2 || in.operand > 0xff00) {
+                e.sltiu(T0, T2, 2);
+                e.or_(T1, T1, T0);
+            }
+        } else {
+            e.sltiu(T0, T2, 2);
+            slowStub(e.bne(T0, ZERO));
+        }
         e.andi(T1, T1, 1);
         uint32_t b = e.bne(T1, ZERO);
-        if (c_hasColor && val >= 0) {
-            Stub& s = addStub(b, ST_COLOR_W, ins[cur].pc, suffix[cur] + c_cycles[ins[cur].op]);
+        if (val >= 0) {
+            Stub& s = addStub(b, ST_BUS_W, ins[cur].pc, 0);
             s.reg = val;
             return &s;
         }
@@ -818,8 +892,16 @@ struct Translator {
             case M_IMM:
                 e.ori(dst, ZERO, v);
                 break;
-            case M_ZP:
             case M_ABS:
+                if (c_hasIo && JBus::isIo(v)) {
+                    e.ori(T2, ZERO, v);
+                    e.addiu(T1, rCYC, suffix[cur]);
+                    e.jal(s_readThunk);
+                    e.move(dst, V0);
+                    break;
+                }
+                [[fallthrough]];
+            case M_ZP:
                 e.lbu(dst, memOff(v), rMEM);
                 break;
             case M_ZPX:
@@ -837,6 +919,7 @@ struct Translator {
                     e.addu(T2, T2, r);
                     if (v > 0xff00) e.andi(T2, T2, 0xffff);
                     Stub* c = ioCheck(dst);
+                    if (c) c->penalty = PEN_INDEXED;
                     e.addu(T1, T2, rMEM);
                     e.lbu(dst, memOff(0), T1);
                     if (c) c->resume = e.here();
@@ -868,7 +951,7 @@ struct Translator {
                 Stub* c = nullptr;
                 if (c_hasIo) {
                     c = ioCheck(dst);
-                    if (c) c->indy = true;
+                    if (c) c->penalty = PEN_INDY;
                     indyPenalty();
                 }
                 e.addu(T1, T2, rMEM);
@@ -1190,7 +1273,25 @@ struct Translator {
                 uint32_t ea;
                 bool isConst = writeAddr(ea);
                 const int val = kind == K_STA ? rA : kind == K_STX ? rX : rY;
-                Stub* c = (c_hasIo && !isConst) ? writeCheck(val) : nullptr;
+                Stub* c = nullptr;
+                if (c_hasIo && isConst && !JBus::direct(ea)) {
+                    if (JBus::isIo(ea)) {
+                        e.ori(T2, ZERO, ea);
+                        e.addiu(T1, rCYC, suffix[cur]);
+                        e.move(T0, val);
+                        e.jal(s_writeThunk);
+                        addStub(e.bne(V0, ZERO), ST_WRITE, nextPc(), suffix[cur]);
+                        return true;
+                    }
+                    loadSlowMap(T1);
+                    e.srl(T1, T1, ea >> 12);
+                    e.andi(T1, T1, 1);
+                    c = &addStub(e.bne(T1, ZERO), ST_BUS_W, in.pc, 0);
+                    c->reg = val;
+                    c->ea = ea;
+                } else if (c_hasIo && !isConst) {
+                    c = writeCheck(val);
+                }
                 storeAt(val, isConst, ea);
                 if (c) c->resume = e.here();
                 return true;
@@ -1441,40 +1542,69 @@ struct Translator {
         return true;
     }
 
-    // Colour RAM ($D800-$DBFF with I/O mapped) is a byte array on the bus side:
-    // do the access here and continue the block. Anything else falls through to
-    // the slow exit, which the caller emits next.
-    void colorStub(Stub& s) {
-        e.andi(T0, T2, 0xfc00);
-        e.xori(T0, T0, 0xd800);
-        uint32_t notColor = e.bne(T0, ZERO);
-        const uint32_t mapped = (uint32_t)JBus::ioMappedFlag();
-        e.lui(AT, (mapped + 0x8000) >> 16);
-        e.lbu(T0, (int16_t)(mapped & 0xffff), AT);
-        uint32_t unmapped = e.beq(T0, ZERO);
-        if (s.indy) indyPenalty();
-        const uint32_t color = (uint32_t)JBus::colorRam();
-        e.andi(T0, T2, 0x3ff);
-        e.lui(AT, (color + 0x8000) >> 16);
-        e.addu(AT, AT, T0);
-        if (s.kind == ST_COLOR_R) {
-            e.lbu(s.reg, (int16_t)(color & 0xffff), AT);
-            e.ori(s.reg, s.reg, 0xf0);
-        } else {
-            e.andi(T1, s.reg, 0x0f);
-            e.sb(T1, (int16_t)(color & 0xffff), AT);
+    // A load or store that goes through the bus, except for colour RAM, which is
+    // done in place.
+    void busStub(Stub& s) {
+        const bool read = s.kind == ST_BUS_R;
+        if (s.ea) e.ori(T2, ZERO, s.ea);
+        if (c_hasColor && !s.ea) {
+            e.andi(T0, T2, 0xfc00);
+            e.xori(T0, T0, 0xd800);
+            uint32_t notColor = e.bne(T0, ZERO);
+            const uint32_t mapped = (uint32_t)JBus::ioMappedFlag();
+            e.lui(AT, (mapped + 0x8000) >> 16);
+            e.lbu(T0, (int16_t)(mapped & 0xffff), AT);
+            uint32_t unmapped = e.beq(T0, ZERO);
+            if (s.penalty == PEN_INDY) indyPenalty();
+            const uint32_t color = (uint32_t)JBus::colorRam();
+            e.andi(T0, T2, 0x3ff);
+            e.lui(AT, (color + 0x8000) >> 16);
+            e.addu(AT, AT, T0);
+            if (read) {
+                e.lbu(s.reg, (int16_t)(color & 0xffff), AT);
+                e.ori(s.reg, s.reg, 0xf0);
+            } else {
+                e.andi(T1, s.reg, 0x0f);
+                e.sb(T1, (int16_t)(color & 0xffff), AT);
+            }
+            e.j(&e.code[s.resume]);
+            e.patch(notColor, e.here());
+            e.patch(unmapped, e.here());
         }
+        if (s.penalty == PEN_INDY) indyPenalty();
+        e.addiu(T1, rCYC, s.after);
+        if (s.penalty == PEN_INDEXED) {
+            // The block takes it from the budget after the load; the address
+            // wrapped its low byte exactly when that is below the index.
+            const Insn& in = ins[s.insn];
+            e.addiu(T5, s_mode[in.op] == M_ABSX ? rX : rY, in.operand & 0xff);
+            e.srl(T5, T5, 8);
+            e.subu(T1, T1, T5);
+        }
+        if (read) {
+            e.jal(s_readThunk);
+            e.move(s.reg, V0);
+            e.j(&e.code[s.resume]);
+            return;
+        }
+        e.move(T0, s.reg);
+        e.jal(s_writeThunk);
+        uint32_t stop = e.bne(V0, ZERO);
         e.j(&e.code[s.resume]);
-        e.patch(notColor, e.here());
-        e.patch(unmapped, e.here());
-        s.kind = ST_SLOW;
+        e.patch(stop, e.here());
+        materialize(e, s.nz);
+        if (s.after) e.addiu(rCYC, rCYC, s.after);
+        exitWith(e, (ins[s.insn].pc + ins[s.insn].len) & 0xffff, EXIT_WRITE);
     }
 
     void emitStubs() {
         for (int i = 0; i < numStubs; i++) {
             Stub& s = stubs[i];
             e.patch(s.branchAt, e.here());
-            if (s.kind == ST_COLOR_R || s.kind == ST_COLOR_W) colorStub(s);
+            if (c_hasIo && (s.kind == ST_BUS_R || s.kind == ST_BUS_W)) {
+                busStub(s);
+                continue;
+            }
             materialize(e, s.nz);
             if (s.adj) e.addiu(rCYC, rCYC, s.adj);
             switch (s.kind) {
@@ -1500,6 +1630,9 @@ struct Translator {
                     break;
                 case ST_IRQ:
                     exitWith(e, s.pc, EXIT_IRQ);
+                    break;
+                case ST_WRITE:
+                    exitWith(e, s.pc, EXIT_WRITE);
                     break;
                 case ST_SMC_STACK:
                     e.ori(T1, ZERO, 0x101);
@@ -1592,15 +1725,16 @@ Stop stepOne(State& st) {
 }
 
 // An instruction that always needs the interpreter, decided from its operand:
-// a constant address that is I/O to read or not plain RAM to write.
+// a read-modify-write or a jump through I/O, or a write to $00 or $01, which can
+// change what the rest of the block should be.
 bool staticSlow(const Insn& in) {
     if (!c_hasIo) return false;
     const uint8_t k = s_kind[in.op];
     const uint8_t mode = s_mode[in.op];
     if (in.op == 0x6c) return JBus::isIo(in.operand) || JBus::isIo((in.operand & 0xff00) | ((in.operand + 1) & 0xff));
     if (mode != M_ABS && mode != M_ZP) return false;
-    if (isReadKind(k)) return JBus::isIo(in.operand);
-    if (isWriteKind(k) || isRmwKind(k)) return !JBus::direct(in.operand);
+    if (isWriteKind(k)) return in.operand < 2;
+    if (isRmwKind(k)) return !JBus::direct(in.operand);
     return false;
 }
 
@@ -1804,11 +1938,13 @@ void m6502jit::invalidateRange(uint32_t lo, uint32_t hi) {
 
 m6502::Stop m6502jit::run(State& st, uint32_t budget) {
     const uint32_t limit = st.cycles + budget;
+    s_limit = limit;
+    s_state = &st;
     bool forceInterp = false;
     while ((int32_t)(limit - st.cycles) > 0) {
         const uint32_t pc = st.pc;
         void* b = forceInterp ? nullptr : s_table[pc];
-        if (!b && !forceInterp && s_hot[pc] != c_noTranslate) {
+        if (!b && !forceInterp && pc >= 0x200 && s_hot[pc] != c_noTranslate) {
             // A start inside translated code is a resume point (after an
             // interrupt or a budget exit). Compiling each one duplicates the
             // block it lands in, so it has to be visited more often first.
@@ -1822,6 +1958,8 @@ m6502::Stop m6502jit::run(State& st, uint32_t budget) {
         forceInterp = false;
         if (b) {
             st.budget = (int32_t)(limit - st.cycles);
+            s_stopReq = false;
+            st.dirty = 0;
             s_enter(b, &st);
             st.cycles = limit - (uint32_t)st.budget;
             switch (st.reason) {
@@ -1861,6 +1999,14 @@ m6502::Stop m6502jit::run(State& st, uint32_t budget) {
                     if (s_stopReq) return Stop::Budget;
                     break;
                 }
+                case EXIT_WRITE:
+                    s_stats.exitsWrite++;
+                    if (st.dirty) {
+                        s_stats.exitsSmc++;
+                        invalidate(st.dirty - 1);
+                    }
+                    if (s_stopReq) return Stop::Budget;
+                    break;
                 case EXIT_IRQ:
                     s_stats.exitsIrq++;
                     if (!st.i && JBus::irqPending()) return Stop::Budget;

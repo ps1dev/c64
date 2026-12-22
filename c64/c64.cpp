@@ -36,6 +36,7 @@ uint8_t g_keys[8];
 uint8_t g_joy[2];
 m6502::State g_cpu;
 bool g_ioMapped;
+uint32_t g_slowMap;
 uint32_t g_raster;
 uint32_t g_frame;
 const uint8_t* g_chargen;
@@ -250,7 +251,7 @@ void spriteEvent(uint32_t line) {
         Shape& sh = g_shapes[g_shapeCount];
         sh.addr = addr;
         if ((addr & 0x7000) != 0x1000) {
-            __builtin_memcpy(sh.data, ((addr < 0xa000 || (addr >> 12) == 0xc) ? g_view : g_ram) + addr, 64);
+            __builtin_memcpy(sh.data, ramAt(addr), 64);
         } else {
             uint8_t* d = reinterpret_cast<uint8_t*>(sh.data);
             for (uint32_t k = 0; k < 64; k++) d[k] = vicRead(at + k);
@@ -507,22 +508,18 @@ void rebank() {
     const uint8_t mapA = (lo && hi) ? 1 : 0;
     const uint8_t mapE = hi ? 1 : 0;
     const uint8_t mapD = (lo || hi) ? (ch ? 2 : 1) : 0;
-    if (mapA != s_mapA) {
-        __builtin_memcpy(g_view + 0xa000, mapA ? s_roms.basic : g_ram + 0xa000, 0x2000);
-        s_mapA = mapA;
-        if (g_bankHook) g_bankHook(0xa000, 0xc000);
-    }
-    if (mapE != s_mapE) {
-        __builtin_memcpy(g_view + 0xe000, mapE ? s_roms.kernal : g_ram + 0xe000, 0x2000);
-        s_mapE = mapE;
-        if (g_bankHook) g_bankHook(0xe000, 0x10000);
-    }
-    if (mapD != s_mapD) {
-        if (mapD == 0) __builtin_memcpy(g_view + 0xd000, g_ram + 0xd000, 0x1000);
-        if (mapD == 1) __builtin_memcpy(g_view + 0xd000, s_roms.chargen, 0x1000);
-        s_mapD = mapD;
-        if (g_bankHook) g_bankHook(0xd000, 0xe000);
-    }
+    auto swap = [](uint8_t& was, uint8_t is, uint32_t at, uint32_t size, uint32_t pages, const uint8_t* rom) {
+        if (is == was) return;
+        if (was == 0) __builtin_memcpy(g_ram + at, g_view + at, size);
+        if (is == 0) __builtin_memcpy(g_view + at, g_ram + at, size);
+        if (is == 1) __builtin_memcpy(g_view + at, rom, size);
+        was = is;
+        g_slowMap = is == 0 ? g_slowMap & ~pages : g_slowMap | pages;
+        if (g_bankHook) g_bankHook(at, at + size);
+    };
+    swap(s_mapA, mapA, 0xa000, 0x2000, 0x0c00, s_roms.basic);
+    swap(s_mapE, mapE, 0xe000, 0x2000, 0xc000, s_roms.kernal);
+    swap(s_mapD, mapD, 0xd000, 0x1000, 0x2000, s_roms.chargen);
     g_ioMapped = mapD == 2;
 }
 
@@ -562,7 +559,8 @@ uint8_t vicRegRead(uint32_t r, uint32_t cyc) {
     }
 }
 
-void vicRegWrite(uint32_t r, uint8_t v, uint32_t cyc) {
+// Returns whether the write can move the next event.
+bool vicRegWrite(uint32_t r, uint8_t v, uint32_t cyc) {
 #ifdef C64_REF
     refWrite(lineAt(cyc), rasterCycle(cyc), r, v);
 #endif
@@ -572,8 +570,8 @@ void vicRegWrite(uint32_t r, uint8_t v, uint32_t cyc) {
         case 0x12:
             g_vic[r] = v;
             if (rasterCompare() == lineAt(cyc)) s_vicIrq |= 1;
-            if (r == 0x12) return;
-            break;
+            if (r == 0x11 && changed) markSpan(shownFrom(cyc));
+            return true;
         case 0x16:
         case 0x18:
         case 0x20:
@@ -585,16 +583,16 @@ void vicRegWrite(uint32_t r, uint8_t v, uint32_t cyc) {
             break;
         case 0x19:
             s_vicIrq &= ~v & 0x0f;
-            return;
+            return true;
         case 0x1a:
             g_vic[0x1a] = v & 0x0f;
-            return;
+            return true;
         case 0x1e:
         case 0x1f:
-            return;
+            return false;
         default: {
             // Everything else is about sprites.
-            if (!changed) return;
+            if (!changed) return false;
             uint32_t mask;
             if (r < 0x10) {
                 mask = (r & 1) ? 0 : 1 << (r >> 1);
@@ -608,11 +606,13 @@ void vicRegWrite(uint32_t r, uint8_t v, uint32_t cyc) {
             const uint32_t line = shownFrom(cyc);
             if (mask & s_dmaMask) spritesTo(mask, line);
             g_vic[r] = v;
-            if (r == 0x15 || r == 0x17 || (r < 0x10 && (r & 1))) findSpriteEvent(s_nextLine);
-            return;
+            if (r != 0x15 && r != 0x17 && (r >= 0x10 || !(r & 1))) return false;
+            findSpriteEvent(s_nextLine);
+            return true;
         }
     }
     if (changed) markSpan(shownFrom(cyc));
+    return false;
 }
 
 inline bool irqLine() { return (s_vicIrq & g_vic[0x1a]) || (s_cia1.icr & s_cia1.mask); }
@@ -659,21 +659,6 @@ uint32_t ioRead(uint32_t a, uint32_t cyc) {
 
 bool irqPending() { return irqLine(); }
 
-bool viewIsRam(uint32_t a) {
-    switch (a >> 12) {
-        case 0xa:
-        case 0xb:
-            return s_mapA == 0;
-        case 0xd:
-            return s_mapD == 0;
-        case 0xe:
-        case 0xf:
-            return s_mapE == 0;
-        default:
-            return a >= 2;
-    }
-}
-
 bool slowWrite(uint32_t a, uint8_t v, uint32_t cyc) {
     if (a < 2) {
         g_view[a] = v;
@@ -688,8 +673,7 @@ bool slowWrite(uint32_t a, uint8_t v, uint32_t cyc) {
                 case 0x1:
                 case 0x2:
                 case 0x3:
-                    vicRegWrite(a & 0x3f, v, cyc);
-                    return true;
+                    return vicRegWrite(a & 0x3f, v, cyc);
                 case 0x4:
                 case 0x5:
                 case 0x6:
@@ -704,28 +688,20 @@ bool slowWrite(uint32_t a, uint8_t v, uint32_t cyc) {
                     return false;
                 case 0xc:
                     ciaWrite(s_cia1, a & 0x0f, v, cyc);
-                    return true;
+                    return a & 0x0c;
                 case 0xd:
                     ciaWrite(s_cia2, a & 0x0f, v, cyc);
 #ifdef C64_REF
                     refBank(lineAt(cyc), rasterCycle(cyc), vicBase() >> 14);
 #endif
                     if (!(a & 0x0d)) markSpan(shownFrom(cyc));
-                    return true;
+                    return a & 0x0c;
                 default:
                     return false;
             }
         }
-        g_ram[a] = v;
-        if (s_mapD == 0) g_view[a] = v;
-        return false;
     }
-    g_ram[a] = v;
-    if (region < 0xc) {
-        if (s_mapA == 0) g_view[a] = v;
-    } else {
-        if (s_mapE == 0) g_view[a] = v;
-    }
+    *ramAt(a) = v;
     return false;
 }
 
@@ -753,6 +729,7 @@ void reset(const Roms& roms) {
     s_cia2.ta = s_cia2.tb = s_cia2.latchA = s_cia2.latchB = 0xffff;
     s_vicIrq = 0;
     s_mapA = s_mapD = s_mapE = 0xff;
+    g_slowMap = 0xec00;
     rebank();
     g_cpu = m6502::State{};
     g_cpu.mem = g_view;
@@ -795,9 +772,9 @@ namespace {
 void latchRow(uint32_t row) {
     const uint32_t at = ((g_vic[0x18] & 0xf0) << 6) + row * 40;
     const uint32_t addr = vicBase() | at;
-    // The screen is almost always in plain RAM outside the character ROM window.
-    if ((addr + 39 < 0xa000 || (addr >> 12) == 0xc) && (addr & 0x7000) != 0x1000) {
-        __builtin_memcpy(g_rowCodes[row], g_view + addr, 40);
+    // A row never crosses a 4K page.
+    if ((addr & 0x7000) != 0x1000) {
+        __builtin_memcpy(g_rowCodes[row], ramAt(addr), 40);
     } else {
         for (uint32_t i = 0; i < 40; i++) g_rowCodes[row][i] = vicRead(at + i);
     }
@@ -945,11 +922,7 @@ void loadPrg(const uint8_t* prg, uint32_t len) {
     const uint32_t at = prg[0] | (prg[1] << 8);
     for (uint32_t i = 2; i < len; i++) {
         const uint32_t a = (at + i - 2) & 0xffff;
-        if (Bus::direct(a)) {
-            g_view[a] = prg[i];
-        } else {
-            g_ram[a] = prg[i];
-        }
+        *ramAt(a) = prg[i];
     }
     if (at == 0x0801) {
         const uint32_t end = (at + len - 2) & 0xffff;

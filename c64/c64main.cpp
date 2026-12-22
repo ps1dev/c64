@@ -28,14 +28,21 @@ SOFTWARE.
 // with the GPU (render.cpp). Prints per-frame timing over the TTY, and in the
 // default build alternates the interpreter and the recompiler in 300-frame
 // windows after READY. so one run carries an A/B.
+//
+// C64_CHECK reads every picture back from VRAM and prints a hash of it, in the
+// form host/run -H prints for the reference picture of the same frame. It is
+// far too slow to play. C64_SCRIPT gives joystick input as frame,bits pairs,
+// with frames counted from the start of the program.
 
 #include <stdint.h>
 
 #include "c64.hh"
+#include "palette.hh"
 #include "render.hh"
 #include "../m6502bench/m6502jit.hh"
 #include "common/hardware/counters.h"
 #include "common/syscalls/syscalls.h"
+#include "psyqo/advancedpad.hh"
 #include "psyqo/application.hh"
 #include "psyqo/gpu.hh"
 #include "psyqo/scene.hh"
@@ -54,6 +61,12 @@ class C64App final : public psyqo::Application {
 class C64Scene final : public psyqo::Scene {
     void start(StartReason) override;
     void frame() override;
+    void readPad();
+#ifdef C64_CHECK
+    void check();
+#endif
+
+    psyqo::AdvancedPad m_pad;
 };
 
 C64App g_app;
@@ -65,6 +78,7 @@ uint32_t s_sumBuild, s_sumEmu, s_sumTotal, s_maxTotal, s_frames, s_lastVsync, s_
 bool s_reportedReady;
 bool s_jit = true;
 uint32_t s_window;
+uint32_t s_startFrame;  // guest frame at which the program was started
 
 void setCore(bool jit) {
     s_jit = jit;
@@ -121,6 +135,7 @@ void C64App::createScene() { pushScene(&g_scene); }
 void C64Scene::start(StartReason) {
     psyqo::GPU& g = gpu();
     render::init(g, c_chargen);
+    m_pad.initialize();
     COUNTERS[2].mode = 0;  // system clock, free running
     c64::reset({c_basic, c_kernal, c_chargen});
     m6502jit::init(c64::g_cpu);
@@ -133,8 +148,62 @@ void C64Scene::start(StartReason) {
     s_lastVsync = g.getFrameCount();
 }
 
+// Pad 1 is the joystick in port 2, the one most games read.
+void C64Scene::readPad() {
+#ifdef C64_SCRIPT
+    static constexpr uint16_t c_script[] = {C64_SCRIPT};
+    if (!s_startFrame) return;
+    const uint32_t f = c64::g_frame - s_startFrame + 1;
+    for (uint32_t i = 0; i + 1 < sizeof(c_script) / sizeof(c_script[0]); i += 2) {
+        if (c_script[i] == f) c64::g_joy[1] = c_script[i + 1];
+    }
+#else
+    using Pad = psyqo::AdvancedPad;
+    auto held = [this](Pad::Button b) -> uint8_t { return m_pad.isButtonPressed(Pad::Pad::Pad1a, b) ? 1 : 0; };
+    uint8_t joy = 0;
+    if (m_pad.isPadConnected(Pad::Pad::Pad1a)) {
+        joy = held(Pad::Up) | held(Pad::Down) << 1 | held(Pad::Left) << 2 | held(Pad::Right) << 3 |
+              (held(Pad::Cross) | held(Pad::Circle) | held(Pad::Start)) << 4;
+    }
+    c64::g_joy[1] = joy;
+#endif
+}
+
+#ifdef C64_CHECK
+// The picture of the guest frame before the one about to run, once the GPU is
+// done with it.
+void C64Scene::check() {
+    using namespace psyqo::Hardware;
+    psyqo::GPU& g = gpu();
+    static uint8_t s_index[32768];
+    if (!s_index[c64::bgr15(c64::c_palette[1]) & 0x7fff]) {
+        __builtin_memset(s_index, 0xff, sizeof(s_index));
+        for (uint32_t i = 0; i < 16; i++) s_index[c64::bgr15(c64::c_palette[i]) & 0x7fff] = i;
+    }
+    if (!s_startFrame || c64::g_frame <= s_startFrame) return;
+    while (g.isChainTransferring()) g.pumpCallbacks();
+    g.waitReady();
+    GPU::Data = 0xc0000000;
+    GPU::Data = g.getParity() ? 256 << 16 : 0;
+    GPU::Data = (240 << 16) | render::c_width;
+    uint32_t h = 2166136261u;
+    for (uint32_t i = 0; i < 240 * render::c_width / 2; i++) {
+        while (!((uint32_t)GPU::Ctrl & 0x08000000)) {
+        }
+        const uint32_t w = GPU::Data;
+        h = (h ^ s_index[w & 0x7fff]) * 16777619u;
+        h = (h ^ s_index[(w >> 16) & 0x7fff]) * 16777619u;
+    }
+    ramsyscall_printf("H %u %08x\n", c64::g_frame - s_startFrame, h);
+}
+#endif
+
 void C64Scene::frame() {
     psyqo::GPU& g = gpu();
+#ifdef C64_CHECK
+    check();
+#endif
+    readPad();
     const uint32_t h0 = hblanks();
     c64::runFrame();
     const uint32_t h1 = hblanks();
@@ -160,6 +229,7 @@ void C64Scene::frame() {
 #ifdef C64_PRG
         c64::loadPrg(c_prg, c_prg_len);
         c64::g_cpu.pc = C64_PRG;
+        s_startFrame = c64::g_frame;
         ramsyscall_printf("C64: started prg (%u bytes) at %04x, guest frame %u\n", c_prg_len, C64_PRG, c64::g_frame);
 #endif
     }
@@ -188,9 +258,9 @@ void C64Scene::frame() {
         if (s_jit) {
             const auto& js = m6502jit::stats();
             ramsyscall_printf(
-                "C64 JIT: compiled %u failed %u words %u chain %u budget %u slow %u irq %u smc %u steps %u interpBlocks %u "
+                "C64 JIT: compiled %u failed %u words %u chain %u budget %u slow %u write %u irq %u smc %u steps %u interpBlocks %u "
                 "interpCycles %u rangeFlushes %u flushes %u killed %u\n",
-                js.compiled, js.compileFailed, js.codeWords, js.exitsChain, js.exitsBudget, js.exitsSlow, js.exitsIrq,
+                js.compiled, js.compileFailed, js.codeWords, js.exitsChain, js.exitsBudget, js.exitsSlow, js.exitsWrite, js.exitsIrq,
                 js.exitsSmc, js.singleSteps, js.interpBlocks, js.interpCycles, js.rangeFlushes, js.flushes, js.blocksKilled);
         }
         s_sumBuild = s_sumEmu = s_sumTotal = s_maxTotal = s_frames = s_vsyncs = 0;

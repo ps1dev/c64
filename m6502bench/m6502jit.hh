@@ -55,6 +55,7 @@ struct Stats {
     uint32_t interpCycles;
     uint32_t exitsSlow;
     uint32_t exitsIrq;
+    uint32_t exitsWrite;
     uint32_t singleSteps;
     uint32_t rangeFlushes;
 };

@@ -26,6 +26,8 @@ SOFTWARE.
 
 #include "render.hh"
 
+#include <stddef.h>
+
 #include "c64.hh"
 #include "palette.hh"
 
@@ -127,7 +129,7 @@ inline void visible(uint32_t a, uint32_t b, F&& f) {
 // Where the VIC-II's address a is in memory. The caller stays within 2K.
 const uint8_t* vicMemory(uint32_t a) {
     if ((a & 0x7000) == 0x1000) return c64::g_chargen + (a & 0x0fff);
-    return ((a < 0xa000 || (a >> 12) == 0xc) ? c64::g_view : c64::g_ram) + a;
+    return c64::ramAt(a);
 }
 
 // ---- Character sets ----
