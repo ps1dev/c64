@@ -57,6 +57,11 @@ psyqo::Coroutine<uint32_t> disc::load(psyqo::GPU&) {
     if (f < 0) co_return 0;
     int got;
     while ((got = PCread(f, s_sector, sizeof(s_sector))) > 0) {
+        // Nothing past the top of memory: the address would wrap to zero page.
+        if (size + got > 65538) {
+            got = -1;
+            break;
+        }
         c64::loadPart(s_sector, size, got);
         size += got;
     }
