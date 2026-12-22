@@ -64,7 +64,7 @@ inline uint32_t rgb24(uint32_t color) {
 // The frame's primitives, as a DMA list laid out in drawing order. Frame N's
 // list is being sent while frame N + 1 builds the other one.
 constexpr uint32_t c_listWords = 24 * 1024;
-constexpr uint32_t c_nodeWords = 15;  // what the GPU's FIFO takes at once
+constexpr uint32_t c_nodeWords = 14;  // what the GPU's FIFO takes at once
 uint32_t s_list[2][c_listWords];
 uint32_t s_parity;
 uint32_t* s_node;  // header of the open node

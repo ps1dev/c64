@@ -38,7 +38,7 @@ void psyqo::GPU::uploadToVRAM(const uint16_t* data, Rect r) {
 void psyqo::GPU::list(const uint32_t* first, const uint32_t* last) {
     for (const uint32_t* n = first;;) {
         const uint32_t count = *n >> 24;
-        if (count > 15) {
+        if (count > 14) {
             fprintf(stderr, "node of %u words\n", count);
             exit(1);
         }
