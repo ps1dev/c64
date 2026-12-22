@@ -150,9 +150,9 @@ uint32_t s_arena[c_arenaWords] __attribute__((aligned(16)));
 uint32_t s_arenaBase;  // first word after the trampolines
 uint32_t s_arenaUsed;
 void* s_table[65536];
-// Blocks translated for D = 1. A D = 0 block containing ADC/SBC redirects here
-// on entry when D is set.
-void* s_tableD[65536];
+// Blocks translated for D = 1, in units of four words from the start of the
+// arena. A D = 0 block containing ADC/SBC redirects here on entry when D is set.
+uint16_t s_tableD[65536];
 uint8_t s_hotD[65536];
 // Where each instruction starts in a checked translation, in units of
 // c_checkedUnit words from the start of the arena. A checked translation tests
@@ -549,6 +549,22 @@ void emitChainJump(Emitter& e, void** table, uint32_t target, uint32_t reason) {
 
 // Jump to the block for a static guest pc, or exit to the dispatcher with it.
 void chainStatic(Emitter& e, uint32_t target) { emitChainJump(e, s_table, target, EXIT_CHAIN); }
+
+// The same through s_tableD.
+void chainDecimal(Emitter& e, uint32_t target) {
+    uint32_t addr = (uint32_t)&s_tableD[target];
+    e.lui(T0, (addr + 0x8000) >> 16);
+    e.lhu(T0, (int16_t)(addr & 0xffff), T0);
+    e.ori(V0, ZERO, target);
+    uint32_t b = e.beq(T0, ZERO);
+    e.li(T1, (uint32_t)s_arena);
+    e.sll(T0, T0, 4);
+    e.addu(T0, T0, T1);
+    e.jr(T0);
+    e.patch(b, e.here());
+    e.ori(A1, ZERO, EXIT_DECIMAL);
+    e.j(s_exitCommon);
+}
 
 // Same with the guest pc in a register.
 void chainDynamic(Emitter& e, int r) {
@@ -1714,7 +1730,8 @@ void recomputeStackFlag() {
 }
 
 void flushAll() {
-    for (uint32_t i = 0; i < 65536; i++) s_table[i] = s_tableD[i] = nullptr;
+    for (uint32_t i = 0; i < 65536; i++) s_table[i] = nullptr;
+    for (uint32_t i = 0; i < 65536; i++) s_tableD[i] = 0;
     for (uint32_t i = 0; i < 65536; i++) s_checked[i] = 0;
     for (uint32_t i = 0; i < sizeof(s_codeBits); i++) s_codeBits[i] = 0;
     s_numBlocks = 0;
@@ -1733,8 +1750,10 @@ void killRange(uint32_t lo, uint32_t hi) {
         if (b.start < hi && b.end > lo) {
             if (b.checked) {
                 for (uint32_t a = b.start; a < b.end; a++) s_checked[a] = 0;
+            } else if (b.dec) {
+                s_tableD[b.start] = 0;
             } else {
-                (b.dec ? s_tableD : s_table)[b.start] = nullptr;
+                s_table[b.start] = nullptr;
             }
             s_hot[b.start] = 0;
             s_hotD[b.start] = 0;
@@ -1941,7 +1960,7 @@ void* compile(State& st, uint32_t start, bool dec, bool checked = false) {
 
     if (entryCheck) {
         e.patch(decBranch, e.here());
-        emitChainJump(e, s_tableD, start, EXIT_DECIMAL);
+        chainDecimal(e, start);
     }
     if (!checked) {
         e.patch(budBranch, e.here());
@@ -1964,7 +1983,11 @@ void* compile(State& st, uint32_t start, bool dec, bool checked = false) {
     b.checked = checked;
     setBits(start, end);
     recomputeStackFlag();
-    if (!checked) (dec ? s_tableD : s_table)[start] = code;
+    if (dec) {
+        s_tableD[start] = ((uint32_t*)code - s_arena) / 4;
+    } else if (!checked) {
+        s_table[start] = code;
+    }
 #ifdef JIT_DUMP
     if (start == JIT_DUMP) {
         ramsyscall_printf("DUMP %04x dec=%d n=%d words=%u\n", start, dec ? 1 : 0, n, e.pos);
