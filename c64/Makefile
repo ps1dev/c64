@@ -5,6 +5,7 @@ SRCS = \
 c64.cpp \
 c64jit.cpp \
 c64main.cpp \
+render.cpp \
 
 CPPFLAGS += -I../nugget
 CXXFLAGS = -std=c++20
