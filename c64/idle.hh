@@ -78,11 +78,17 @@ static uint8_t portRead(uint32_t reg);
 static void portWrite(uint32_t reg, uint8_t v);
 static uint32_t ports();
 static bool s_usesPorts;
-static uint32_t s_headPorts, s_inputs;
+static uint32_t s_headPorts;
 
-static uint32_t inputs() {
+struct Inputs {
+    uint32_t keys[2], joys;
+    bool operator==(const Inputs& o) const { return keys[0] == o.keys[0] && keys[1] == o.keys[1] && joys == o.joys; }
+};
+static Inputs s_inputs;
+
+static Inputs inputs() {
     const uint32_t* const keys = reinterpret_cast<const uint32_t*>(c64::g_keys);
-    return (keys[0] ^ (keys[1] * 0x01000193)) ^ (c64::g_joy[0] | c64::g_joy[1] << 8) * 0x9e3779b1;
+    return {{keys[0], keys[1]}, c64::g_joy[0] | (uint32_t)c64::g_joy[1] << 8};
 }
 
 static c64::IdleStats s_counts;
@@ -545,7 +551,7 @@ static void leave(m6502::State& st) {
 
 static bool resume(const m6502::State& st) {
     if (!sameRegisters(st, s_head)) return false;
-    if (s_usesPorts && (ports() != s_headPorts || inputs() != s_inputs)) return false;
+    if (s_usesPorts && (ports() != s_headPorts || !(inputs() == s_inputs))) return false;
     for (uint32_t i = 0; i < s_byteCount; i++) {
         const uint32_t a = s_byte[i];
         if (c64::g_view[a] == s_byteValue[i]) continue;
@@ -573,7 +579,7 @@ static bool run(m6502::State& st, uint32_t budget, uint32_t quiet) {
     if (s_phase == Away) {
         if (!resume(st)) forget();
     }
-    if (s_usesPorts && s_phase != None && inputs() != s_inputs) forget();
+    if (s_usesPorts && s_phase != None && !(inputs() == s_inputs)) forget();
     if (s_phase == None) {
         if (!s_enabled) return false;
         if (s_wait) return false;

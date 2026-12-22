@@ -253,6 +253,9 @@ void C64Scene::frame() {
 #endif
     readPad();
     const uint32_t h0 = hblanks();
+#ifdef C64_SAMPLE
+    sid::sampled(false);  // nothing from the wait for the vsync
+#endif
 #ifndef C64_TRANSLATIONS
 #define C64_TRANSLATIONS 12
 #endif

@@ -2021,8 +2021,12 @@ uint32_t blockAround(const uint8_t* mem, uint32_t pc) {
     for (uint32_t start = pc; start-- > low;) {
         if (!s_table[start]) continue;
         uint32_t a = start;
-        while (a < pc && s_len[mem[a]] && !endsTranslation(mem[a])) a += s_len[mem[a]];
-        if (a == pc) return start;
+        int n = 0;
+        while (a < pc && n < c_maxInsns && s_len[mem[a]] && !endsTranslation(mem[a])) {
+            a += s_len[mem[a]];
+            n++;
+        }
+        if (a == pc && n < c_maxInsns) return start;
     }
     return pc;
 }
