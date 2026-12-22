@@ -63,7 +63,7 @@ inline uint32_t rgb24(uint32_t color) {
 
 // The frame's primitives, as a DMA list laid out in drawing order. Frame N's
 // list is being sent while frame N + 1 builds the other one.
-constexpr uint32_t c_listWords = 14 * 1024;
+constexpr uint32_t c_listWords = 24 * 1024;
 constexpr uint32_t c_nodeWords = 14;  // what the GPU's FIFO takes at once
 uint32_t s_list[2][c_listWords];
 uint32_t s_parity;
@@ -133,6 +133,7 @@ const uint8_t* vicMemory(uint32_t a) {
 }
 
 // ---- Character sets ----
+// A bitmap is drawn as four of these, 256 cells of 8 bytes each.
 
 constexpr uint32_t c_sets = 8;
 struct CharSet {
@@ -158,6 +159,23 @@ void uploadGlyph(uint32_t set, uint32_t code, const uint8_t* rows) {
     }
 }
 
+// The whole set, when that is less than its glyphs one by one.
+void uploadSet(uint32_t set) {
+    openUpload(640 + (set & 2) * 32, (set & 4) * 64 + setV(set), 64, 128);
+    const uint8_t* data = reinterpret_cast<const uint8_t*>(s_sets[set].data);
+    const uint32_t* table = s_expand1;
+    for (uint32_t pass = 0; pass < 2; pass++) {
+        for (uint32_t y = 0; y < 64; y++) {
+            const uint8_t* from = data + (y >> 3) * 256 + (y & 7);
+            for (uint32_t c = 0; c < 32; c += 8) {
+                uint32_t* p = emit(8);
+                for (uint32_t k = 0; k < 8; k++, from += 8) p[k] = table[*from];
+            }
+        }
+        table = s_expand2;
+    }
+}
+
 // The set holding the characters at addr, brought up to date with memory.
 uint32_t findSet(uint32_t addr) {
     uint32_t best = 0, oldest = ~0u;
@@ -177,6 +195,8 @@ uint32_t findSet(uint32_t addr) {
     s.addr = addr;
     s.used = c64::g_frame;
     const uint32_t* from = reinterpret_cast<const uint32_t*>(vicMemory(addr));
+    static uint8_t s_changed[256];
+    uint32_t changed = 0;
     for (uint32_t c = 0; c < 256; c++) {
         const uint32_t w0 = from[c * 2], w1 = from[c * 2 + 1];
         if (w0 == s.data[c * 2] && w1 == s.data[c * 2 + 1]) continue;
@@ -185,9 +205,17 @@ uint32_t findSet(uint32_t addr) {
         const uint32_t bit = 1u << (c & 31);
         if (w0 | w1) {
             s.blank[c >> 5] &= ~bit;
-            uploadGlyph(best, c, reinterpret_cast<const uint8_t*>(&s.data[c * 2]));
         } else {
             s.blank[c >> 5] |= bit;
+        }
+        s_changed[changed++] = c;
+    }
+    if (changed > 180) {
+        uploadSet(best);
+    } else {
+        for (uint32_t i = 0; i < changed; i++) {
+            const uint32_t c = s_changed[i];
+            uploadGlyph(best, c, reinterpret_cast<const uint8_t*>(&s.data[c * 2]));
         }
     }
     return best;
@@ -301,9 +329,9 @@ struct Strip {
     uint8_t lines;
     uint8_t rc;  // row of the characters at that line
     uint8_t row;
-    uint8_t set;
+    uint8_t set[2];  // a bitmap row can need two
     uint8_t scroll;
-    enum Mode : uint8_t { Text, Multi, Extended } mode;
+    enum Mode : uint8_t { Text, Multi, Bitmap, MultiBitmap, Extended } mode;  // as ECM, BMM, MCM
     uint8_t bg[4];
     uint32_t addr;
 };
@@ -357,7 +385,7 @@ void findStrips() {
             if (a < top) a = top;
             if (b > bottom) b = bottom;
             const uint32_t mode = ((s.d011 >> 4) & 6) | ((s.d016 >> 4) & 1);
-            if (!(s.d011 & 0x10) || a >= b || (mode != 0 && mode != 1 && mode != 4)) {
+            if (!(s.d011 & 0x10) || a >= b || mode > Strip::Extended) {
                 open = nullptr;
                 continue;
             }
@@ -367,15 +395,15 @@ void findStrips() {
             t.rc = a - start;
             t.row = r;
             t.scroll = s.d016 & 7;
-            t.mode = mode == 0 ? Strip::Text : mode == 1 ? Strip::Multi : Strip::Extended;
+            t.mode = Strip::Mode(mode);
             t.bg[0] = s.d021 & 15;
             t.bg[1] = s.d022 & 15;
             t.bg[2] = s.d023 & 15;
             t.bg[3] = s.d024 & 15;
-            t.addr = (s.bank << 14) | ((s.d018 & 0x0e) << 10);
+            t.addr = (s.bank << 14) | ((s.d018 & ((mode & 2) ? 0x08 : 0x0e)) << 10);
             if (open && open->line + open->lines == (int)a && open->addr == t.addr && open->scroll == t.scroll &&
                 open->mode == t.mode &&
-                (t.mode == Strip::Text || (open->bg[1] == t.bg[1] && open->bg[2] == t.bg[2] &&
+                (t.mode == Strip::Text || (t.mode & 2) || (open->bg[1] == t.bg[1] && open->bg[2] == t.bg[2] &&
                                            (t.mode == Strip::Multi || (open->bg[0] == t.bg[0] && open->bg[3] == t.bg[3]))))) {
                 open->lines += t.lines;
                 continue;
@@ -390,23 +418,42 @@ void findStrips() {
 // Characters [from, to) of a strip. With `front`, only the pixels a sprite
 // behind the graphics does not cover.
 void drawStrip(const Strip& t, uint32_t from, uint32_t to, bool front) {
-    const uint32_t* blank = s_sets[t.set].blank;
     const uint8_t* codes = c64::g_rowCodes[t.row];
     const uint8_t* colors = c64::g_rowColors[t.row];
-    setPage(setPageWord(t.set));
-    const uint32_t v = setV(t.set) + t.rc;
     uint32_t xy = ((t.line - 31) << 16) | (24 + t.scroll + from * 8);
     const uint32_t wh = (t.lines << 16) | 8;
+    auto cell = [&](uint32_t clut, uint32_t v, uint32_t glyph) {
+        uint32_t* p = emit(4);
+        p[0] = 0x65808080;
+        p[1] = xy;
+        p[2] = (clut << 16) | ((v + (glyph >> 5) * 8) << 8) | ((glyph & 31) * 8);
+        p[3] = wh;
+    };
+    if (t.mode & 2) {
+        uint32_t vc = t.row * 40 + from;
+        const uint32_t first = (t.row * 40) >> 8;
+        for (uint32_t i = from; i < to; i++, vc++, xy += 8) {
+            const uint32_t set = t.set[(vc >> 8) - first];
+            const uint32_t glyph = vc & 255, hi = codes[i] >> 4, lo = codes[i] & 15;
+            const bool blank = (s_sets[set].blank[glyph >> 5] >> (glyph & 31)) & 1;
+            const uint32_t v = setV(set) + t.rc;
+            if (blank && (front || t.mode == Strip::MultiBitmap)) continue;
+            setPage(setPageWord(set));
+            if (t.mode == Strip::Bitmap) {
+                cell(front ? clut3(hi, 0, 0) : clutPair(lo, hi), v, glyph);
+            } else {
+                cell(front ? clutFront(lo, colors[i]) : clut3(hi, lo, colors[i]), v + 64, glyph);
+            }
+        }
+        return;
+    }
+    const uint32_t* blank = s_sets[t.set[0]].blank;
+    setPage(setPageWord(t.set[0]));
+    const uint32_t v = setV(t.set[0]) + t.rc;
     if (t.mode == Strip::Extended) {
         for (uint32_t i = from; i < to; i++, xy += 8) {
-            const uint32_t code = codes[i] & 63;
-            const uint32_t bg = t.bg[codes[i] >> 6];
-            const uint32_t clut = front ? clut3(colors[i], 0, 0) : clutPair(bg, colors[i]);
-            uint32_t* p = emit(4);
-            p[0] = 0x65808080;
-            p[1] = xy;
-            p[2] = (clut << 16) | ((v + (code >> 5) * 8) << 8) | ((code & 31) * 8);
-            p[3] = wh;
+            const uint32_t clut = front ? clut3(colors[i], 0, 0) : clutPair(t.bg[codes[i] >> 6], colors[i]);
+            cell(clut, v, codes[i] & 63);
         }
         return;
     }
@@ -415,18 +462,11 @@ void drawStrip(const Strip& t, uint32_t from, uint32_t to, bool front) {
         const uint32_t code = codes[i];
         if ((blank[code >> 5] >> (code & 31)) & 1) continue;
         const uint32_t color = colors[i];
-        uint32_t clut, vv = v + (code >> 5) * 8;
         if (t.mode == Strip::Multi && (color & 8)) {
-            clut = multi + (color & 7);
-            vv += 64;
+            cell(multi + (color & 7), v + 64, code);
         } else {
-            clut = clut3(t.mode == Strip::Multi ? color & 7 : color, 0, 0);
+            cell(clut3(t.mode == Strip::Multi ? color & 7 : color, 0, 0), v, code);
         }
-        uint32_t* p = emit(4);
-        p[0] = 0x65808080;
-        p[1] = xy;
-        p[2] = (clut << 16) | (vv << 8) | ((code & 31) * 8);
-        p[3] = wh;
     }
 }
 
@@ -474,10 +514,54 @@ void drawFront(const SpriteSeg& g) {
     }
 }
 
+// Lines [a, b) of the window with no text row on them, which show the last byte
+// of the VIC-II's bank over and over in black.
+void drawIdle(const c64::Span& s, uint32_t a, uint32_t b) {
+    if (s.d011 & 0x40) return;
+    const uint32_t bits = *vicMemory((s.bank << 14) | 0x3fff);
+    const bool bitmap = s.d011 & 0x20, multi = s.d016 & 0x10;
+    if (bitmap && !multi) {
+        rect(24, a - 31, 320, b - a, 0);
+        return;
+    }
+    if (!bits) return;
+    const uint32_t left = 24 + (s.d016 & 7);
+    if (bits == 0xff) {
+        rect(left, a - 31, 344 - left, b - a, 0);
+        return;
+    }
+    for (uint32_t x = left; x < 344; x += 8) {
+        for (uint32_t k = 0; k < 8; k++) {
+            const bool on = (bitmap ? (bits >> (6 - (k & 6))) & 3 : (bits >> (7 - k)) & 1) != 0;
+            if (on) rect(x + k, a - 31, 1, b - a, 0);
+        }
+    }
+}
+
+// The parts of a window span between text rows.
+void drawIdleParts(const c64::Span& s, uint32_t a, uint32_t b) {
+    for (uint32_t r = 0; r < c64::g_rowCount && a < b; r++) {
+        const uint32_t row = c64::g_rowLine[r];
+        if (row >= b) break;
+        if (row > a) drawIdle(s, a, row);
+        if (row + 8 > a) a = row + 8;
+    }
+    if (a < b) drawIdle(s, a, b);
+}
+
 void build() {
     // Textures first.
     findStrips();
-    for (uint32_t i = 0; i < s_stripCount; i++) s_strips[i].set = findSet(s_strips[i].addr);
+    for (uint32_t i = 0; i < s_stripCount; i++) {
+        Strip& t = s_strips[i];
+        if (t.mode & 2) {
+            const uint32_t vc = t.row * 40;
+            t.set[0] = findSet(t.addr + (vc >> 8) * 2048);
+            t.set[1] = findSet(t.addr + ((vc + 39) >> 8) * 2048);
+        } else {
+            t.set[0] = findSet(t.addr);
+        }
+    }
     const uint32_t sprites = c64::g_spriteCount;
     bool behind = false;
     for (uint32_t i = 0; i < sprites; i++) {
@@ -502,7 +586,8 @@ void build() {
         const uint32_t wa = a > top ? a : top, wb = b < bottom ? b : bottom;
         if (wa < wb) {
             bar(wa, wb, border, (s.d016 & 8) ? 1 : 2);
-            const uint32_t color = s.d021 & 15;
+            // ECM with either of the other mode bits shows black.
+            const uint32_t color = ((s.d011 & 0x40) && ((s.d011 & 0x20) || (s.d016 & 0x10))) ? 0 : s.d021 & 15;
             if (runY >= 0 && color == runColor && runY + runH == wa) {
                 runH += wb - wa;
             } else {
@@ -516,6 +601,13 @@ void build() {
     }
     if (runY >= 0) rect(24, runY - 31, 320, runH, runColor);
 
+    for (uint32_t i = 0; i < c64::g_spanCount; i++) {
+        const c64::Span& s = c64::g_spans[i];
+        if (!(s.d011 & 0x10)) continue;
+        const uint32_t top = windowTop(s.d011), bottom = windowBottom(s.d011);
+        const uint32_t a = s.line > top ? s.line : top, b = spanEnd(i) < bottom ? spanEnd(i) : bottom;
+        if (a < b) drawIdleParts(s, a, b);
+    }
     for (uint32_t i = 0; i < s_stripCount; i++) drawStrip(s_strips[i], 0, 40, false);
 
     // Sprite 0 is the frontmost.

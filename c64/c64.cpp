@@ -32,7 +32,7 @@ uint8_t g_view[65536];
 uint8_t g_ram[65536];
 uint8_t g_color[1024];
 uint8_t g_vic[64];
-uint8_t g_keys[8];
+alignas(4) uint8_t g_keys[8];
 uint8_t g_joy[2];
 m6502::State g_cpu;
 bool g_ioMapped;
@@ -405,8 +405,11 @@ uint8_t ciaRead(Cia& c, uint32_t r, uint32_t cyc, bool isCia1) {
             if (isCia1) {
                 const uint8_t cols = c.pra | ~c.ddra;
                 uint8_t rows = 0;
-                for (uint32_t col = 0; col < 8; col++) {
-                    if (!(cols & (1 << col))) rows |= g_keys[col];
+                const uint32_t* k = reinterpret_cast<const uint32_t*>(g_keys);
+                if (k[0] | k[1]) {
+                    for (uint32_t col = 0; col < 8; col++) {
+                        if (!(cols & (1 << col))) rows |= g_keys[col];
+                    }
                 }
                 v &= ~(rows | g_joy[0]);
             }

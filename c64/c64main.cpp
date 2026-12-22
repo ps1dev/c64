@@ -74,6 +74,7 @@ C64Scene g_scene;
 
 uint32_t hblanks() { return COUNTERS[1].value; }
 
+uint32_t s_maxEmu, s_maxFrame, s_over;  // the worst frame, and frames over a vsync
 uint32_t s_sumBuild, s_sumEmu, s_sumTotal, s_maxTotal, s_frames, s_lastVsync, s_vsyncs;
 bool s_reportedReady;
 bool s_jit = true;
@@ -216,7 +217,12 @@ void C64Scene::frame() {
     const uint32_t total = (uint16_t)(h2 - h0);
     s_sumEmu += emu;
     s_sumTotal += total;
-    if (total > s_maxTotal) s_maxTotal = total;
+    if (total > s_maxTotal) {
+        s_maxTotal = total;
+        s_maxEmu = emu;
+        s_maxFrame = c64::g_frame;
+    }
+    if (total > 262) s_over++;
     s_frames++;
     const uint32_t vs = g.getFrameCount();
     s_vsyncs += vs - s_lastVsync;
@@ -255,6 +261,9 @@ void C64Scene::frame() {
             avgTotUs / 1000, avgTotUs % 1000, maxUs / 1000, maxUs % 1000, s_frames, s_vsyncs, c64::stats().irqs,
             c64::stats().badLines, c64::stats().illegal, render::stats().words, render::stats().uploads,
             render::stats().dropped);
+        ramsyscall_printf("C64 WORST frame %u: emu %u us, total %u us; %u of %u frames over 16.65 ms\n", s_maxFrame,
+                          s_maxEmu * 6356 / 100, maxUs, s_over, s_frames);
+        s_over = 0;
         if (s_jit) {
             const auto& js = m6502jit::stats();
             ramsyscall_printf(

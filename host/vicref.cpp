@@ -52,6 +52,7 @@ uint32_t s_vc, s_vcBase, s_rc, s_vmli;
 uint8_t s_matrix[40], s_colorLine[40];
 uint8_t s_shift, s_code, s_colorNow, s_pair;
 uint32_t s_shiftPos;
+bool s_loaded;  // the shift register has been loaded on this line
 struct {
     uint8_t data, code, color;
     bool valid;
@@ -91,6 +92,7 @@ void pixel(int32_t x) {
         s_code = s_next.code;
         s_colorNow = s_next.color;
         s_shiftPos = 0;
+        s_loaded = true;
         s_next.valid = false;
     }
     const uint32_t mode = ((s_reg[0x11] >> 4) & 6) | ((s_reg[0x16] >> 4) & 1);
@@ -130,7 +132,9 @@ void pixel(int32_t x) {
             c = 0;
             break;
     }
-    if (s_vertBorder) {
+    // XSCROLL leaves a gap at the left, taken to be background. The description
+    // does not say what the modes with other background colours show there.
+    if (s_vertBorder || !s_loaded) {
         v = 0;
         c = bg;
     }
@@ -183,6 +187,7 @@ void step() {
         for (auto& s : s_spr) s.pos = -1;
         s_next.valid = false;
         s_shift = 0;
+        s_loaded = false;
     }
     if (s_line == 0x30 && (s_reg[0x11] & 0x10)) s_den = true;
     const bool bad = badLine();

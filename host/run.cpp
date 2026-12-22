@@ -32,8 +32,8 @@ SOFTWARE.
 // The program is started with RUN once READY. is up, or at -e's address. Frames
 // count from that point. -j holds the port 2 joystick bits (hex) from a frame on.
 // -d writes a frame as <dir>/<frame>.ppm: what the PlayStation draws, then the
-// reference, then where they differ. -D does that for the first few frames that
-// differ. -H prints a hash of every reference picture.
+// reference, then where they differ. -D lists the frames that differ and does
+// that for the first few. -H prints a hash of every reference picture.
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -101,12 +101,14 @@ int main(int argc, char** argv) {
     std::string dir = ".";
     bool hashes = false;
     uint32_t dumpDiffs = 0;
+    bool listDiffs = false;
     for (int i = 2; i < argc; i++) {
         const std::string a = argv[i];
         if (a == "-H") {
             hashes = true;
         } else if (a == "-D") {
             dumpDiffs = 6;
+            listDiffs = true;
         } else if (i + 1 < argc) {
             const char* v = argv[++i];
             if (a == "-e") entry = strtoul(v, nullptr, 16);
@@ -156,10 +158,8 @@ int main(int argc, char** argv) {
                 worstFrame = f - 1;
             }
             const bool want = n && dumpDiffs;
-            if (want) {
-                dumpDiffs--;
-                printf("frame %u: %u pixels differ\n", f - 1, n);
-            }
+            if (want) dumpDiffs--;
+            if (n && listDiffs) printf("frame %u: %u pixels differ\n", f - 1, n);
             if (want || dumps.count(f - 1)) dump(dir + "/" + std::to_string(f - 1) + ".ppm", mine);
         }
         render::frame(gpu);
