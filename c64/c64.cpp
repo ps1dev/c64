@@ -989,7 +989,9 @@ void loadPart(const uint8_t* data, uint32_t at, uint32_t size) {
         } else if (at == 1) {
             s_loadAt |= data[i] << 8;
         } else {
-            *ramAt((s_loadAt + at - 2) & 0xffff) = data[i];
+            // A program that runs past the top of memory loses what does not fit.
+            const uint32_t to = s_loadAt + at - 2;
+            if (to <= 0xffff) *ramAt(to) = data[i];
         }
     }
 }

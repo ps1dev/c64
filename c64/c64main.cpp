@@ -235,6 +235,8 @@ void C64Scene::startProgram(uint32_t entry, uint32_t size) {
 psyqo::Coroutine<> C64Scene::loadFromDisc() {
     const uint32_t size = co_await disc::load(gpu());
     if (!size) {
+        // Part of one may be in memory.
+        if (s_jit) m6502jit::invalidateRange(0, 0x10000);
         ramsyscall_printf("C64: no GAME.PRG\n");
         co_return;
     }
