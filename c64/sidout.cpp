@@ -34,6 +34,9 @@ SOFTWARE.
 #include "psyqo/kernel.hh"
 #include "psyqo/spu.hh"
 #include "sid.hh"
+#ifdef C64_SAMPLE
+#include "c64.hh"
+#endif
 
 // SPU voices 0 to 2 play the tones of the SID's voices, 3 to 5 their noise.
 
@@ -58,6 +61,8 @@ constexpr uint32_t c_period = 17700;
 constexpr uint32_t c_sampleRate = 8;
 uint16_t s_samples[4096];
 uint32_t s_sampled, s_elsewhere;
+constexpr uint32_t c_ring = 6000;
+uint32_t s_code[c_ring], s_codes;  // samples in RAM past the text, for blocks
 void sample() {
     const uint32_t pc = *reinterpret_cast<uint32_t*>(**reinterpret_cast<uint32_t**>(0x108) + 8 + 32 * 4);
     const uint32_t at = ((pc & 0x1fffff) - 0x10000) / 32;
@@ -66,6 +71,7 @@ void sample() {
         s_samples[at]++;
     } else {
         s_elsewhere++;
+        if (s_codes < c_ring && (pc & 0x1fffff) < 0x1fff00 && (s_sampled & 3) == 0) s_code[s_codes++] = pc & 0x1fffff;
     }
 }
 #else
@@ -204,12 +210,28 @@ void sid::start() {
 
 void sid::play() {
 #ifdef C64_SAMPLE
-    if (s_sampled > 60000) {
+    if (s_sampled > 90000) {
         ramsyscall_printf("C64 SAMPLES %u, not in the program text %u\n", s_sampled, s_elsewhere);
         for (uint32_t i = 0; i < 4096; i++) {
             if (s_samples[i] > 60) ramsyscall_printf("P %08x %u\n", 0x80010000 + i * 32, s_samples[i]);
             s_samples[i] = 0;
         }
+        // Which translated block each of those is in, by guest address.
+        void* const* table = c64::g_cpu.table;
+        for (uint32_t i = 0; i < s_codes; i++) {
+            uint32_t best = 0, at = 0;
+            for (uint32_t p = 0; p < 65536; p++) {
+                const uint32_t c = reinterpret_cast<uint32_t>(table[p]) & 0x1fffff;
+                if (c <= s_code[i] && c > best) {
+                    best = c;
+                    at = p;
+                }
+            }
+            s_code[i] = at << 16 | ((s_code[i] - best) >> 2 & 0xffff);
+        }
+        for (uint32_t i = 0; i < s_codes; i++) ramsyscall_printf("B%08x%c", s_code[i], (i & 7) == 7 ? '\n' : ' ');
+        ramsyscall_printf("\nC64 SAMPLES end, %u of them\n", s_codes);
+        s_codes = 0;
         s_sampled = s_elsewhere = 0;
     }
 #endif

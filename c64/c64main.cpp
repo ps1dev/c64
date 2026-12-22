@@ -79,6 +79,13 @@ uint32_t s_late;  // frames that took more than one vsync
 uint32_t s_maxEmu, s_maxFrame, s_over;  // the worst frame, and frames over a vsync
 uint32_t s_sumBuild, s_sumEmu, s_sumTotal, s_maxTotal, s_frames, s_lastVsync, s_vsyncs;
 bool s_reportedReady;
+#ifdef C64_SPIKES
+struct Spike {
+    uint32_t frame, emu, build, did[5];
+};
+Spike s_spike[64];
+uint32_t s_spikes;
+#endif
 bool s_jit = true;
 uint32_t s_window;
 uint32_t s_startFrame;  // guest frame at which the program was started
@@ -242,6 +249,23 @@ void C64Scene::frame() {
         s_maxFrame = c64::g_frame;
     }
     if (total > 262) s_over++;
+#ifdef C64_SPIKES
+    // Every slow frame, kept and printed with the report.
+    {
+        static uint32_t s_was[5];
+        const auto& js = m6502jit::stats();
+        const auto& idle = c64::idleStats();
+        const uint32_t now[5] = {js.compiled, js.interpCycles, js.exitsBudget, idle.trials, idle.skipped};
+        if (s_spikes < 64 && total > 262) {
+            Spike& s = s_spike[s_spikes++];
+            s.frame = c64::g_frame;
+            s.emu = emu;
+            s.build = total - emu;
+            for (uint32_t i = 0; i < 5; i++) s.did[i] = now[i] - s_was[i];
+        }
+        for (uint32_t i = 0; i < 5; i++) s_was[i] = now[i];
+    }
+#endif
     s_frames++;
     const uint32_t vs = g.getFrameCount();
     s_vsyncs += vs - s_lastVsync;
@@ -288,6 +312,14 @@ void C64Scene::frame() {
         ramsyscall_printf("C64 IDLE: %u trials, %u loops, %u resumed, %u cycles\n", c64::idleStats().trials, c64::idleStats().found,
                           c64::idleStats().resumed, c64::idleStats().skipped);
         ramsyscall_printf("C64 SID: %u slices late, %u skipped\n", sid::outStats().starved, sid::outStats().skipped);
+#ifdef C64_SPIKES
+        for (uint32_t i = 0; i < s_spikes; i++) {
+            const Spike& s = s_spike[i];
+            ramsyscall_printf("K %u emu %u build %u us: %u compiled, %u interpreted, %u budget, %u trials, %u skipped\n", s.frame,
+                              s.emu * 6356 / 100, s.build * 6356 / 100, s.did[0], s.did[1], s.did[2], s.did[3], s.did[4]);
+        }
+        s_spikes = 0;
+#endif
         s_over = 0;
         if (s_jit) {
             const auto& js = m6502jit::stats();
