@@ -52,7 +52,32 @@ sid::OutStats s_stats;
 // 33868800 / 8 / (4 * 59.826), and a bit.
 constexpr uint32_t c_period = 17700;
 
+#ifdef C64_SAMPLE
+// Where the program is, sampled 32 times a frame. The addresses are 32 bytes
+// apart and the counts go to the TTY from time to time.
+constexpr uint32_t c_sampleRate = 8;
+uint16_t s_samples[4096];
+uint32_t s_sampled, s_elsewhere;
+void sample() {
+    const uint32_t pc = *reinterpret_cast<uint32_t*>(**reinterpret_cast<uint32_t**>(0x108) + 8 + 32 * 4);
+    const uint32_t at = ((pc & 0x1fffff) - 0x10000) / 32;
+    s_sampled++;
+    if (at < 4096) {
+        s_samples[at]++;
+    } else {
+        s_elsewhere++;
+    }
+}
+#else
+constexpr uint32_t c_sampleRate = 1;
+#endif
+
 void tick() {
+#ifdef C64_SAMPLE
+    sample();
+    static uint32_t s_turn;
+    if (++s_turn % c_sampleRate) return;
+#endif
     uint32_t tail = s_tail;
     const uint32_t waiting = s_head - tail;
     if (waiting == 0) {
@@ -171,13 +196,23 @@ void sid::start() {
 
     const uint32_t event = psyqo::Kernel::openEvent(0xf2000002, 2, EVENT_MODE_CALLBACK, []() { tick(); });
     syscall_enableEvent(event);
-    COUNTERS[2].target = c_period;
+    COUNTERS[2].target = c_period / c_sampleRate;
     COUNTERS[2].mode = TM_CLK_DIV8 | TM_RESET_TARGET | TM_IRQ_TARGET | TM_IRQ_REPEAT;
     syscall_enableTimerIRQ(2);
     syscall_setTimerAutoAck(2, 1);
 }
 
 void sid::play() {
+#ifdef C64_SAMPLE
+    if (s_sampled > 60000) {
+        ramsyscall_printf("C64 SAMPLES %u, not in the program text %u\n", s_sampled, s_elsewhere);
+        for (uint32_t i = 0; i < 4096; i++) {
+            if (s_samples[i] > 60) ramsyscall_printf("P %08x %u\n", 0x80010000 + i * 32, s_samples[i]);
+            s_samples[i] = 0;
+        }
+        s_sampled = s_elsewhere = 0;
+    }
+#endif
     const uint32_t head = s_head;
     // With the queue full the interrupt has stopped. The frame is dropped.
     static Slice s_dropped[c_slices];
