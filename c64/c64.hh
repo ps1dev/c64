@@ -31,8 +31,9 @@ SOFTWARE.
 #include "../m6502bench/m6502.hh"
 
 // A C64 (NTSC, 6567R8 VIC-II) on top of the m6502 core. CPU and VIC-II share
-// one clock: the machine runs one raster line at a time, 65 cycles each, and a
-// bad line hands only 25 of them to the CPU.
+// one clock of 65 cycles per raster line. Between two events the CPU gets the
+// same number of cycles on every line: 65, less what sprite DMA takes. A bad
+// line takes 40 more.
 //
 // Memory: g_view is what the CPU sees, so the core's direct accesses (zero
 // page, stack, operands, vectors) read the right thing. $0000-$9FFF and
@@ -53,13 +54,16 @@ extern uint8_t g_vic[64];
 extern m6502::State g_cpu;
 extern bool g_ioMapped;
 extern uint32_t g_raster;
-extern uint32_t g_stolen;
 extern uint32_t g_frame;
 extern const uint8_t* g_chargen;
 
 // Keyboard matrix: bit r of g_keys[c] set means the key at column c, row r is
 // held. Column is what CIA1 port A selects, row is what port B reads.
 extern uint8_t g_keys[8];
+
+// Joysticks, index 0 for port 1 and 1 for port 2: bits 0-4 are up, down, left,
+// right and fire, set while held.
+extern uint8_t g_joy[2];
 
 struct Roms {
     const uint8_t* basic;
@@ -70,11 +74,12 @@ struct Roms {
 void reset(const Roms& roms);
 
 // What the renderer needs, as spans of lines over which the VIC registers it
-// reads did not change. A register write mid-line takes effect from that line.
-// Drawing happens after the frame, so the emulation loop stays small.
+// reads did not change. A register write takes effect from its own line in the
+// left half of the display window and from the next line after that. Drawing
+// happens after the frame, so the emulation loop stays small.
 struct Span {
     uint16_t line;  // first line of the span; it lasts until the next one starts
-    uint8_t d011, d016, d018, d020, d021;
+    uint8_t d011, d016, d018, d020, d021, d022, d023, d024;
     uint8_t bank;  // VIC bank, 0-3
 };
 static constexpr uint32_t c_maxSpans = 320;
@@ -85,6 +90,37 @@ extern uint8_t g_rowCodes[25][40];
 extern uint8_t g_rowColors[25][40];
 extern uint16_t g_rowLine[25];
 extern uint32_t g_rowCount;
+
+// A run of lines over which one sprite kept its position, shape and colours.
+struct SpriteSeg {
+    uint16_t line, x;
+    uint8_t lines;
+    uint8_t row2;    // first line's row of the shape, times two
+    uint8_t sprite;  // 0-7
+    uint8_t flags;
+    uint8_t color, mm0, mm1;
+    uint8_t shape;  // index in g_shapes
+};
+static constexpr uint8_t c_sprMulticolor = 1, c_sprExpandX = 2, c_sprExpandY = 4, c_sprBehind = 8;
+static constexpr uint32_t c_maxSpriteSegs = 192;
+extern SpriteSeg g_sprites[c_maxSpriteSegs];
+extern uint32_t g_spriteCount;
+
+// The 63 bytes of each sprite shape shown this frame, copied when the sprite
+// started, with the address they came from.
+struct Shape {
+    uint32_t data[16];
+    uint32_t addr;
+};
+static constexpr uint32_t c_maxShapes = 64;
+extern Shape g_shapes[c_maxShapes];
+extern uint32_t g_shapeCount;
+
+// The shape's row, leftmost pixel in bit 23.
+static inline uint32_t shapeRow(const Shape& s, uint32_t row) {
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(s.data) + row * 3;
+    return (p[0] << 16) | (p[1] << 8) | p[2];
+}
 
 void runFrame();
 
@@ -154,6 +190,15 @@ static inline uint8_t vicRead(uint32_t a14) {
     if (!(base & 0x4000) && (a14 & 0x3000) == 0x1000) return g_chargen[a14 & 0x0fff];
     return ramByte(base | (a14 & 0x3fff));
 }
+
+#ifdef C64_REF
+// The host reference renderer (host/vicref.cpp) follows the machine through
+// these. A cycle is a VIC-II cycle within the line, counted from 0.
+void refWrite(uint32_t line, uint32_t cycle, uint32_t reg, uint8_t v);
+void refBank(uint32_t line, uint32_t cycle, uint8_t bank);
+void refLine(uint32_t line);
+void refCollision(uint32_t line, uint32_t cycle, uint32_t reg, uint8_t got);
+#endif
 
 struct Stats {
     uint32_t illegal;

@@ -26,8 +26,6 @@ SOFTWARE.
 
 #include "c64.hh"
 
-
-
 namespace c64 {
 
 uint8_t g_view[65536];
@@ -35,10 +33,10 @@ uint8_t g_ram[65536];
 uint8_t g_color[1024];
 uint8_t g_vic[64];
 uint8_t g_keys[8];
+uint8_t g_joy[2];
 m6502::State g_cpu;
 bool g_ioMapped;
 uint32_t g_raster;
-uint32_t g_stolen;
 uint32_t g_frame;
 const uint8_t* g_chargen;
 
@@ -70,7 +68,26 @@ struct Cia {
 };
 Cia s_cia1, s_cia2;
 
-inline uint32_t now(uint32_t cyc) { return cyc + g_stolen; }
+// CPU cycles and machine time run side by side from an anchor at a line start.
+// From there on every line gives the CPU s_avail cycles.
+uint32_t s_segCyc, s_segT, s_avail;
+uint8_t s_dmaMask;     // sprites whose DMA is on
+uint32_t s_badLine;    // the last bad line
+uint32_t s_stealLeft;  // of the sprite DMA cycles, those at the start of a line
+
+inline uint32_t now(uint32_t cyc) {
+    const uint32_t d = cyc - s_segCyc;
+    if (s_avail == c_cyclesPerLine) return s_segT + d;
+    return s_segT + d / s_avail * c_cyclesPerLine + d % s_avail;
+}
+
+// The CPU cycle count at machine time t.
+inline uint32_t cycleFor(uint32_t t) {
+    const uint32_t d = t - s_segT;
+    if (s_avail == c_cyclesPerLine) return s_segCyc + d;
+    const uint32_t r = d % c_cyclesPerLine;
+    return s_segCyc + d / c_cyclesPerLine * s_avail + (r < s_avail ? r : s_avail);
+}
 
 // The raster line a CPU cycle falls on.
 inline uint32_t lineAt(uint32_t cyc) {
@@ -78,13 +95,29 @@ inline uint32_t lineAt(uint32_t cyc) {
     return l < c_linesPerFrame ? l : c_linesPerFrame - 1;
 }
 
+// Where in its line a CPU cycle falls, as a VIC-II cycle from 0. On a bad line
+// the CPU runs before cycle 12 and after cycle 53.
+inline uint32_t rasterCycle(uint32_t cyc) {
+    uint32_t r = (now(cyc) - s_frameT0) % c_cyclesPerLine;
+    if (lineAt(cyc) == s_badLine && r >= c_badLineSteal && r < c_badLineSteal + 12) r -= c_badLineSteal;
+    return r + s_stealLeft;
+}
+
+// The first line that shows a register write made at cyc.
+inline uint32_t shownFrom(uint32_t cyc) {
+    // Cycle 15 is the left edge of the display window, 55 the right one.
+    return lineAt(cyc) + (rasterCycle(cyc) >= 35 ? 1 : 0);
+}
+
 // Start a span at `line` holding the current registers, after a write that may
 // have changed them.
 void markSpan(uint32_t line) {
+    if (line >= c_linesPerFrame) return;  // the next frame starts with it
     Span& last = g_spans[g_spanCount - 1];
     const uint8_t bank = vicBase() >> 14;
     if (last.d011 == g_vic[0x11] && last.d016 == g_vic[0x16] && last.d018 == g_vic[0x18] &&
-        last.d020 == g_vic[0x20] && last.d021 == g_vic[0x21] && last.bank == bank) {
+        last.d020 == g_vic[0x20] && last.d021 == g_vic[0x21] && last.d022 == g_vic[0x22] &&
+        last.d023 == g_vic[0x23] && last.d024 == g_vic[0x24] && last.bank == bank) {
         return;
     }
     Span* sp = &last;
@@ -98,7 +131,183 @@ void markSpan(uint32_t line) {
     sp->d018 = g_vic[0x18];
     sp->d020 = g_vic[0x20];
     sp->d021 = g_vic[0x21];
+    sp->d022 = g_vic[0x22];
+    sp->d023 = g_vic[0x23];
+    sp->d024 = g_vic[0x24];
     sp->bank = bank;
+}
+
+// Sprites. DMA starts on the line after the one whose number matches Y, and a
+// sprite then runs its 21 rows whatever $D015 says. Its state is brought up to a
+// line before anything it depends on changes.
+struct Sprite {
+    uint16_t line;  // first line not yet in a segment
+    uint8_t row2;   // the shape row for that line, times two
+    uint8_t shape;
+};
+Sprite s_sprite[8];
+uint32_t s_spriteEvent;  // next line where a sprite starts or ends
+uint8_t s_collision[2];  // $D01E, $D01F
+uint32_t s_collideFrom;  // first segment not yet looked at for collisions
+uint32_t s_collideUsed;  // frames left in which the collisions are worth having
+uint8_t s_steal[256];
+
+// The cycles sprite DMA takes from the CPU on one line. Each sprite uses two
+// cycles, in order. The bus is claimed three cycles ahead, so a gap of a single
+// sprite does not give it back.
+uint32_t stealFor(uint32_t mask) {
+    uint32_t n = 0, gap = 9;
+    for (uint32_t i = 0; i < 8; i++) {
+        if (!(mask & (1 << i))) {
+            gap++;
+            continue;
+        }
+        n += gap == 0 ? 2 : gap == 1 ? 4 : 5;
+        gap = 0;
+    }
+    return n;
+}
+
+uint32_t spriteX(uint32_t i) { return g_vic[i * 2] | ((g_vic[0x10] >> i) & 1) << 8; }
+
+// Close the segments of the sprites in mask at line.
+void spritesTo(uint32_t mask, uint32_t line) {
+    mask &= s_dmaMask;
+    if (line > c_linesPerFrame) line = c_linesPerFrame;
+    for (uint32_t i = 0; mask; i++, mask >>= 1) {
+        if (!(mask & 1)) continue;
+        Sprite& s = s_sprite[i];
+        if (line <= s.line) continue;
+        const uint32_t n = line - s.line;
+        const uint32_t bit = 1 << i;
+        const bool ey = g_vic[0x17] & bit;
+        if (g_spriteCount < c_maxSpriteSegs) {
+            SpriteSeg& g = g_sprites[g_spriteCount++];
+            g.line = s.line;
+            g.x = spriteX(i);
+            g.lines = n;
+            g.row2 = s.row2;
+            g.sprite = i;
+            g.flags = ((g_vic[0x1c] & bit) ? c_sprMulticolor : 0) | ((g_vic[0x1d] & bit) ? c_sprExpandX : 0) |
+                      (ey ? c_sprExpandY : 0) | ((g_vic[0x1b] & bit) ? c_sprBehind : 0);
+            g.color = g_vic[0x27 + i] & 15;
+            g.mm0 = g_vic[0x25] & 15;
+            g.mm1 = g_vic[0x26] & 15;
+            g.shape = s.shape;
+        }
+        s.row2 += ey ? n : n * 2;
+        s.line = line;
+    }
+}
+
+// The first line from `from` on where a sprite starts or ends.
+void findSpriteEvent(uint32_t from) {
+    uint32_t e = c_linesPerFrame;
+    const uint32_t enabled = g_vic[0x15];
+    for (uint32_t i = 0; i < 8; i++) {
+        const uint32_t bit = 1 << i;
+        uint32_t l;
+        if (s_dmaMask & bit) {
+            const Sprite& s = s_sprite[i];
+            const uint32_t left = 42 - s.row2;
+            l = s.line + ((g_vic[0x17] & bit) ? left : (left + 1) / 2);
+        } else if (enabled & bit) {
+            l = g_vic[i * 2 + 1] + 1;
+            if (l < from) l += 256;
+        } else {
+            continue;
+        }
+        if (l >= from && l < e) e = l;
+    }
+    s_spriteEvent = e;
+}
+
+void setDma(uint32_t mask, uint32_t line) {
+    if (mask == s_dmaMask) return;
+    s_dmaMask = mask;
+    const uint32_t t = s_frameT0 + line * c_cyclesPerLine;
+    s_segCyc = cycleFor(t);
+    s_segT = t;
+    s_avail = c_cyclesPerLine - s_steal[mask];
+    s_stealLeft = s_steal[mask & 0xf8];
+}
+
+void spriteEvent(uint32_t line) {
+    uint32_t dma = s_dmaMask;
+    const uint8_t prev = line ? line - 1 : c_linesPerFrame - 1;
+    for (uint32_t i = 0; i < 8; i++) {
+        const uint32_t bit = 1 << i;
+        Sprite& s = s_sprite[i];
+        if (dma & bit) {
+            const uint32_t left = 42 - s.row2;
+            if (s.line + ((g_vic[0x17] & bit) ? left : (left + 1) / 2) > line) continue;
+            spritesTo(bit, line);
+            dma &= ~bit;
+        }
+        if (!(g_vic[0x15] & bit) || g_vic[i * 2 + 1] != prev || g_shapeCount == c_maxShapes) continue;
+        const uint32_t at = vicRead(((g_vic[0x18] & 0xf0) << 6) + 0x3f8 + i) << 6;
+        const uint32_t addr = vicBase() | at;
+        Shape& sh = g_shapes[g_shapeCount];
+        sh.addr = addr;
+        if ((addr & 0x7000) != 0x1000) {
+            __builtin_memcpy(sh.data, ((addr < 0xa000 || (addr >> 12) == 0xc) ? g_view : g_ram) + addr, 64);
+        } else {
+            uint8_t* d = reinterpret_cast<uint8_t*>(sh.data);
+            for (uint32_t k = 0; k < 64; k++) d[k] = vicRead(at + k);
+        }
+        s.shape = g_shapeCount++;
+        s.line = line;
+        s.row2 = 0;
+        dma |= bit;
+    }
+    setDma(dma, line);
+    findSpriteEvent(line + 1);
+}
+
+// The opaque pixels of a segment's shape k lines down, leftmost in bit 47.
+uint64_t opaqueRow(const SpriteSeg& g, uint32_t k) {
+    const uint32_t row = (g.row2 + ((g.flags & c_sprExpandY) ? k : k * 2)) >> 1;
+    uint32_t b = shapeRow(g_shapes[g.shape], row);
+    if (g.flags & c_sprMulticolor) {
+        b |= (b >> 1) & 0x555555;
+        b |= (b & 0x555555) << 1;
+    }
+    if (!(g.flags & c_sprExpandX)) return (uint64_t)b << 24;
+    uint64_t w = 0;
+    for (uint32_t i = 0; i < 24; i++) {
+        if (b & (1 << i)) w |= (uint64_t)3 << (i * 2);
+    }
+    return w;
+}
+
+// Sprite-sprite collisions of the segments closed since the last call.
+void collideSprites() {
+    for (uint32_t i = s_collideFrom; i < g_spriteCount; i++) {
+        const SpriteSeg& a = g_sprites[i];
+        for (uint32_t j = 0; j < i; j++) {
+            const SpriteSeg& b = g_sprites[j];
+            const uint8_t both = (1 << a.sprite) | (1 << b.sprite);
+            if (a.sprite == b.sprite || (s_collision[0] & both) == both) continue;
+            const uint32_t lo = a.line > b.line ? a.line : b.line;
+            const uint32_t ea = a.line + a.lines, eb = b.line + b.lines;
+            const uint32_t hi = ea < eb ? ea : eb;
+            const int32_t dx = (int32_t)b.x - (int32_t)a.x;
+            if (lo >= hi || dx >= 48 || dx <= -48) continue;
+            for (uint32_t l = lo; l < hi; l++) {
+                uint64_t ra = opaqueRow(a, l - a.line), rb = opaqueRow(b, l - b.line);
+                if (dx >= 0) {
+                    rb >>= dx;
+                } else {
+                    ra >>= -dx;
+                }
+                if (ra & rb) {
+                    s_collision[0] |= both;
+                    break;
+                }
+            }
+        }
+    }
+    s_collideFrom = g_spriteCount;
 }
 
 void ciaUpdate(Cia& c, uint32_t t) {
@@ -165,7 +374,9 @@ uint8_t ciaRead(Cia& c, uint32_t r, uint32_t cyc, bool isCia1) {
     switch (r) {
         case 0: {
             uint8_t v = c.pra | ~c.ddra;
-            if (!isCia1) {
+            if (isCia1) {
+                v &= ~g_joy[1];
+            } else {
                 // IEC inputs: with nothing on the bus, CLK IN and DATA IN follow
                 // our own (inverted) outputs.
                 v = (v & 0x3f) | ((~c.pra & c.ddra & 0x10) ? 0x40 : 0) | ((~c.pra & c.ddra & 0x20) ? 0x80 : 0);
@@ -180,7 +391,7 @@ uint8_t ciaRead(Cia& c, uint32_t r, uint32_t cyc, bool isCia1) {
                 for (uint32_t col = 0; col < 8; col++) {
                     if (!(cols & (1 << col))) rows |= g_keys[col];
                 }
-                v &= ~rows;
+                v &= ~(rows | g_joy[0]);
             }
             return v;
         }
@@ -317,8 +528,17 @@ uint8_t vicRegRead(uint32_t r, uint32_t cyc) {
         case 0x1a:
             return g_vic[0x1a] | 0xf0;
         case 0x1e:
-        case 0x1f:
-            return 0;
+        case 0x1f: {
+            s_collideUsed = 120;
+            spritesTo(0xff, shownFrom(cyc));
+            collideSprites();
+            const uint8_t v = s_collision[r - 0x1e];
+            s_collision[r - 0x1e] = 0;
+#ifdef C64_REF
+            refCollision(lineAt(cyc), rasterCycle(cyc), r, v);
+#endif
+            return v;
+        }
         default:
             if (r >= 0x20 && r <= 0x2e) return g_vic[r] | 0xf0;
             if (r > 0x2e) return 0xff;
@@ -327,27 +547,56 @@ uint8_t vicRegRead(uint32_t r, uint32_t cyc) {
 }
 
 void vicRegWrite(uint32_t r, uint8_t v, uint32_t cyc) {
-    const uint32_t line = lineAt(cyc);
+#ifdef C64_REF
+    refWrite(lineAt(cyc), rasterCycle(cyc), r, v);
+#endif
+    const uint8_t changed = g_vic[r] ^ v;
     switch (r) {
         case 0x11:
         case 0x12:
             g_vic[r] = v;
-            if (rasterCompare() == line) s_vicIrq |= 1;
+            if (rasterCompare() == lineAt(cyc)) s_vicIrq |= 1;
+            if (r == 0x12) return;
+            break;
+        case 0x16:
+        case 0x18:
+        case 0x20:
+        case 0x21:
+        case 0x22:
+        case 0x23:
+        case 0x24:
+            g_vic[r] = v;
             break;
         case 0x19:
             s_vicIrq &= ~v & 0x0f;
-            break;
+            return;
         case 0x1a:
             g_vic[0x1a] = v & 0x0f;
-            break;
+            return;
         case 0x1e:
         case 0x1f:
-            break;
-        default:
+            return;
+        default: {
+            // Everything else is about sprites.
+            if (!changed) return;
+            uint32_t mask;
+            if (r < 0x10) {
+                mask = (r & 1) ? 0 : 1 << (r >> 1);
+            } else if (r == 0x25 || r == 0x26) {
+                mask = g_vic[0x1c];
+            } else if (r >= 0x27) {
+                mask = r < 0x2f ? 1 << (r - 0x27) : 0;
+            } else {
+                mask = r == 0x15 ? 0 : changed;
+            }
+            const uint32_t line = shownFrom(cyc);
+            if (mask & s_dmaMask) spritesTo(mask, line);
             g_vic[r] = v;
-            break;
+            if (r == 0x15 || r == 0x17 || (r < 0x10 && (r & 1))) findSpriteEvent(s_nextLine);
+            return;
+        }
     }
-    markSpan(line);
+    if (changed) markSpan(shownFrom(cyc));
 }
 
 inline bool irqLine() { return (s_vicIrq & g_vic[0x1a]) || (s_cia1.icr & s_cia1.mask); }
@@ -442,7 +691,10 @@ bool slowWrite(uint32_t a, uint8_t v, uint32_t cyc) {
                     return true;
                 case 0xd:
                     ciaWrite(s_cia2, a & 0x0f, v, cyc);
-                    markSpan(lineAt(cyc));
+#ifdef C64_REF
+                    refBank(lineAt(cyc), rasterCycle(cyc), vicBase() >> 14);
+#endif
+                    if (!(a & 0x0d)) markSpan(shownFrom(cyc));
                     return true;
                 default:
                     return false;
@@ -493,9 +745,17 @@ void reset(const Roms& roms) {
     g_cpu.nz = 1;
     g_cpu.pc = g_view[0xfffc] | (g_view[0xfffd] << 8);
     g_raster = 0;
-    g_stolen = 0;
     g_frame = 0;
     s_frameT0 = 0;
+    s_segCyc = s_segT = 0;
+    s_avail = c_cyclesPerLine;
+    s_dmaMask = 0;
+    s_stealLeft = 0;
+    for (uint32_t i = 0; i < 256; i++) s_steal[i] = stealFor(i);
+    s_collision[0] = s_collision[1] = 0;
+    s_collideUsed = 0;
+    g_spriteCount = g_shapeCount = 0;
+    __builtin_memset(g_joy, 0, sizeof(g_joy));
     s_nmiLine = false;
     __builtin_memset(&s_stats, 0, sizeof(s_stats));
 }
@@ -504,6 +764,10 @@ Span g_spans[c_maxSpans];
 uint32_t g_spanCount;
 uint16_t g_rowLine[25];
 uint32_t g_rowCount;
+SpriteSeg g_sprites[c_maxSpriteSegs];
+uint32_t g_spriteCount;
+Shape g_shapes[c_maxShapes];
+uint32_t g_shapeCount;
 #ifdef C64_PROF
 uint32_t g_profRun, g_profCalls;
 #endif
@@ -548,11 +812,15 @@ bool isBadLine(uint32_t line) {
 
 void lineStart(uint32_t line) {
     g_raster = line;
+#ifdef C64_REF
+    refLine(line);
+#endif
     if (line == 0x30) s_denFrame = g_vic[0x11] & 0x10;
     if (line == rasterCompare()) s_vicIrq |= 1;
-    const bool bad = isBadLine(line);
-    if (bad) {
-        g_stolen += c_badLineSteal;
+    if (line == s_spriteEvent) spriteEvent(line);
+    if (isBadLine(line)) {
+        s_badLine = line;
+        s_segCyc -= c_badLineSteal;
         s_stats.badLines++;
         if (s_row < 24) {
             latchRow(++s_row);
@@ -563,12 +831,17 @@ void lineStart(uint32_t line) {
 }
 
 // The next line from `from` whose start the scheduler has to stop at: a bad
-// line, the raster compare line, the DEN latch line, or the end of the frame.
+// line, the raster compare line, the DEN latch line, a sprite starting or
+// ending, or the end of the frame.
 uint32_t nextEventLine(uint32_t from) {
+#ifdef C64_REF
+    return from;
+#endif
     uint32_t e = c_linesPerFrame;
     if (from <= 0x30) e = 0x30;
     const uint32_t cmp = rasterCompare();
     if (cmp >= from && cmp < e) e = cmp;
+    if (s_spriteEvent >= from && s_spriteEvent < e) e = s_spriteEvent;
     if (s_denFrame) {
         uint32_t l = from < 0x30 ? 0x30 : from;
         const uint32_t ys = g_vic[0x11] & 7u;
@@ -583,17 +856,28 @@ uint32_t nextEventLine(uint32_t from) {
 void runFrame() {
     s_nextLine = 0;
     s_row = -1;
+    s_badLine = c_linesPerFrame;
     g_rowCount = 0;
     g_spanCount = 1;
     g_spans[0].line = 0;
     g_spans[0].d011 = ~g_vic[0x11];
     markSpan(0);
+    // A sprite still running at the end of the last frame goes on at line 0.
+    g_spriteCount = s_collideFrom = g_shapeCount = 0;
+    for (uint32_t i = 0; i < 8; i++) {
+        if (!(s_dmaMask & (1 << i))) continue;
+        Sprite& s = s_sprite[i];
+        s.line = 0;
+        if (s.shape != g_shapeCount) g_shapes[g_shapeCount] = g_shapes[s.shape];
+        s.shape = g_shapeCount++;
+    }
+    findSpriteEvent(0);
     const uint32_t frameEnd = s_frameT0 + c_linesPerFrame * c_cyclesPerLine;
     for (;;) {
-        uint32_t t = g_cpu.cycles + g_stolen;
+        uint32_t t = now(g_cpu.cycles);
         while (s_nextLine < c_linesPerFrame && (int32_t)(t - (s_frameT0 + s_nextLine * c_cyclesPerLine)) >= 0) {
             lineStart(s_nextLine++);
-            t = g_cpu.cycles + g_stolen;
+            t = now(g_cpu.cycles);
         }
         if ((int32_t)(t - frameEnd) >= 0) break;
         ciaUpdate(s_cia1, t);
@@ -614,7 +898,7 @@ void runFrame() {
         uint32_t e = s_frameT0 + nextEventLine(s_nextLine) * c_cyclesPerLine;
         e = ciaNextIrq(s_cia1, e);
         e = ciaNextIrq(s_cia2, e);
-        int32_t budget = (int32_t)(e - t);
+        int32_t budget = (int32_t)(cycleFor(e) - g_cpu.cycles);
         if (budget <= 0) budget = 1;
 #ifdef C64_PROF
         const uint16_t p0 = profTick();
@@ -628,9 +912,14 @@ void runFrame() {
             // JMP * or a branch to itself idles until the next event; an illegal
             // opcode jams the CPU the same way.
             if (why == m6502::Stop::Illegal) s_stats.illegal++;
-            const uint32_t target = e - g_stolen;
+            const uint32_t target = cycleFor(e);
             if ((int32_t)(target - g_cpu.cycles) > 0) g_cpu.cycles = target;
         }
+    }
+    spritesTo(0xff, c_linesPerFrame);
+    if (s_collideUsed) {
+        s_collideUsed--;
+        collideSprites();
     }
     s_frameT0 = frameEnd;
     g_frame++;
