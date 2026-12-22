@@ -224,6 +224,9 @@ void C64Scene::startProgram(uint32_t entry, uint32_t size) {
         return;
     }
     if (s_jit) m6502jit::invalidateRange(0, 0x10000);
+    // The KERNAL may have been in the middle of its interrupt.
+    c64::g_cpu.i = 0;
+    c64::g_cpu.d = 0;
     c64::g_cpu.pc = entry;
     s_startFrame = c64::g_frame;
     ramsyscall_printf("C64: started prg (%u bytes) at %04x, guest frame %u\n", size, entry, c64::g_frame);

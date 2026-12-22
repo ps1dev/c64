@@ -174,7 +174,7 @@ static void trial(m6502::State& st, uint32_t budget) {
                 }
                 [[fallthrough]];
             case 0x02:
-                if (op == 0x02 || (op & 0x9f) == 0x82 || op < 0xa0) break;
+                if (op != 0xa2 && op != 0xa0 && op != 0xc0 && op != 0xe0) break;
                 [[fallthrough]];
             case 0x09:
                 if (op == 0x89) break;

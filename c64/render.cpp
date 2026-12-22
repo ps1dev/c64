@@ -85,13 +85,13 @@ inline void closeNode() {
 // Room for a primitive of n words. The slack at the end of the list means a
 // primitive that does not fit is dropped whole.
 inline uint32_t* emit(uint32_t n) {
+    if (s_at >= s_end) {
+        static uint32_t s_dropped[c_nodeWords];
+        s_stats.dropped++;
+        return s_dropped;
+    }
     if (s_at + n > s_node + 1 + c_nodeWords) closeNode();
     uint32_t* p = s_at;
-    if (p >= s_end) {
-        s_stats.dropped++;
-        s_at = s_node + 1;
-        return p;
-    }
     s_at = p + n;
     return p;
 }
@@ -109,6 +109,10 @@ void openUpload(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
     p[2] = (h << 16) | w;
     s_stats.uploads++;
 }
+
+// Whether an upload of this many words is sure to fit. Half of one would have the
+// GPU take what follows it for the rest.
+inline bool room(uint32_t words) { return s_at + words + words / 4 + c_nodeWords * 2 < s_end; }
 
 void rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t color) {
     uint32_t* p = emit(3);
@@ -205,7 +209,11 @@ uint32_t findSet(uint32_t addr) {
         s.blank[c] = (w0 | w1) == 0;
         s_changed[changed++] = c;
     }
-    if (changed > 180) {
+    if (!room(changed > 180 ? 64 * 64 + 4 : changed * 22)) {
+        // Next time, then.
+        s_stats.dropped++;
+        for (uint32_t i = 0; i < changed; i++) s.data[s_changed[i] * 2] ^= ~0u;
+    } else if (changed > 180) {
         uploadSet(best);
     } else {
         for (uint32_t i = 0; i < changed; i++) {
@@ -310,7 +318,12 @@ uint32_t findTexture(const SpriteSeg& g) {
     if (t.key != key || !sameShape(t.data, sh.data)) {
         t.key = key;
         __builtin_memcpy(t.data, sh.data, sizeof(t.data));
-        uploadShape(slot, t.data, flags);
+        if (room(256)) {
+            uploadShape(slot, t.data, flags);
+        } else {
+            s_stats.dropped++;
+            t.key = 0;
+        }
     }
     t.used = c64::g_frame;
     return slot;

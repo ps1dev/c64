@@ -570,8 +570,9 @@ inline bool irqLine() { return (s_vicIrq & g_vic[0x1a]) || (s_cia1.icr & s_cia1.
 // The lines up to the one the CPU is on have started with the registers as they
 // were. None of them is an event, or the CPU would have stopped there.
 void passLines(uint32_t cyc) {
-    const uint32_t next = lineAt(cyc) + 1;
-    if (next > s_nextLine && next <= s_plannedLine) s_nextLine = next;
+    uint32_t next = lineAt(cyc) + 1;
+    if (next > s_plannedLine) next = s_plannedLine;
+    if (next > s_nextLine) s_nextLine = next;
 }
 
 // Returns whether the CPU has to stop for the write: an event may now come
@@ -584,14 +585,21 @@ bool vicRegWrite(uint32_t r, uint8_t v, uint32_t cyc) {
     switch (r) {
         case 0x11:
         case 0x12:
+        {
             passLines(cyc);
+            // The interrupt comes from the comparison becoming true.
+            const uint32_t line = lineAt(cyc);
+            const bool was = rasterCompare() == line;
             g_vic[r] = v;
-            if (rasterCompare() == lineAt(cyc)) s_vicIrq |= 1;
+            // Either it has just done so, or it did when this line started and that
+            // is still to be processed.
+            if (was ? s_nextLine <= line : rasterCompare() == line) s_vicIrq |= 1;
             if (r == 0x11) {
                 if (changed) markSpan(shownFrom(cyc));
                 return true;
             }
             return irqLine() || rasterCompare() < s_plannedLine;
+        }
         case 0x16:
         case 0x18:
         case 0x20:
@@ -656,7 +664,9 @@ uint32_t ioRead(uint32_t a, uint32_t cyc) {
         case 0x7: {
             const uint32_t r = a & 0x1f;
             if (r == 0x19 || r == 0x1a) return 0xff;
-            if (r == 0x1b || r == 0x1c) {
+            // As of the end of the last frame.
+            if (r == 0x1c) return sid::envelope(2);
+            if (r == 0x1b) {
                 s_lfsr = (s_lfsr >> 1) | (((s_lfsr ^ (s_lfsr >> 5)) & 1) << 22);
                 return s_lfsr & 0xff;
             }
@@ -879,8 +889,13 @@ void runFrame() {
     markSpan(0);
     // A sprite still running at the end of the last frame goes on at line 0.
     g_spriteCount = s_collideFrom = g_shapeCount = 0;
-    for (uint32_t i = 0; i < 8; i++) {
-        if (!(s_dmaMask & (1 << i))) continue;
+    // In the order of their shapes, which move down over the ones that are done.
+    for (uint32_t left = s_dmaMask; left;) {
+        uint32_t i = 8;
+        for (uint32_t k = 0; k < 8; k++) {
+            if ((left & (1 << k)) && (i == 8 || s_sprite[k].shape < s_sprite[i].shape)) i = k;
+        }
+        left &= ~(1 << i);
         Sprite& s = s_sprite[i];
         s.line = 0;
         if (s.shape != g_shapeCount) g_shapes[g_shapeCount] = g_shapes[s.shape];

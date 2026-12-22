@@ -111,6 +111,13 @@ void tick() {
     s_tail = tail + 1;
 }
 
+alignas(4) uint8_t s_piece[8192];
+uint32_t s_pieceAt, s_filled;
+void sendPiece() {
+    psyqo::SPU::dmaWrite(s_pieceAt, s_piece, s_filled);
+    s_filled = 0;
+}
+
 #ifdef C64_SOUNDCHECK
 // Reads sound RAM back and says what is not what was put there, then plays the
 // pulses on voice 1 and shows what the SPU captured of them.
@@ -176,7 +183,15 @@ void soundCheck() {
 const sid::OutStats& sid::outStats() { return s_stats; }
 
 void sid::start() {
-    makeSamples([](uint32_t address, const uint8_t* data, uint32_t size) { psyqo::SPU::dmaWrite(address, data, size); });
+    // The end of a transfer takes long to be sure of, so there are few of them.
+    // The samples come in order and without gaps.
+    makeSamples([](uint32_t address, const uint8_t* data, uint32_t size) {
+        if (s_filled + size > sizeof(s_piece)) sendPiece();
+        if (!s_filled) s_pieceAt = address;
+        __builtin_memcpy(s_piece + s_filled, data, size);
+        s_filled += size;
+    });
+    sendPiece();
     // Silent voices, standing still until the first slice. The end of a sample
     // goes to the repeat address, and a voice that finds no loop there turns
     // itself off for good, so it has to be set before anything moves.
