@@ -43,7 +43,7 @@ typedef m6502::FlatBus JBus;
 #endif
 
 #ifndef M6502JIT_ARENA_WORDS
-#define M6502JIT_ARENA_WORDS (256 * 1024)
+#define M6502JIT_ARENA_WORDS (224 * 1024)
 #endif
 
 // The nugget i-cache flush (common/hardware/flushcache.s). It masks interrupts
@@ -142,10 +142,6 @@ enum ExitReason : uint32_t {
 };
 
 constexpr uint32_t c_threshold = 2;
-#ifndef M6502JIT_THRESHOLD_COVERED
-#define M6502JIT_THRESHOLD_COVERED 16
-#endif
-constexpr uint32_t c_thresholdCovered = M6502JIT_THRESHOLD_COVERED;
 constexpr int c_maxInsns = 40;
 constexpr uint32_t c_arenaWords = M6502JIT_ARENA_WORDS;
 constexpr uint32_t c_maxBlocks = 4096;
@@ -158,15 +154,23 @@ void* s_table[65536];
 // on entry when D is set.
 void* s_tableD[65536];
 uint8_t s_hotD[65536];
+// Where each instruction starts in a checked translation, in units of
+// c_checkedUnit words from the start of the arena. A checked translation tests
+// the budget before every instruction instead of once for the block, so it can
+// be entered at any of them and stops exactly on time. It covers the end of a
+// run, where a whole block no longer fits, and picks up again in the middle of
+// one.
+uint16_t s_checked[65536];
+constexpr uint32_t c_checkedUnit = c_arenaWords > 2 * 65536 ? 4 : 2;
 uint8_t s_codeBits[8192 + 4];
 // Visits before translation. c_noTranslate marks an entry point whose first
 // instruction always needs the interpreter; it is single-stepped instead.
 uint8_t s_hot[65536];
 constexpr uint8_t c_noTranslate = 0xff;
 bool s_failSlow;
-// Bytes that have ever been written while covered by translated code. Blocks
-// never start on or extend over them, so self-modifying code stays interpreted
-// and does not churn compile/invalidate.
+// Bytes that have ever been written while covered by translated code. An
+// immediate or an absolute address made of them is read from memory each time,
+// and they no longer count as covered. Blocks stop at any other use of them.
 uint8_t s_smcHist[8192];
 
 bool smcTouched(uint32_t pc, uint32_t len) {
@@ -178,7 +182,7 @@ bool smcTouched(uint32_t pc, uint32_t len) {
 
 struct Block {
     uint32_t start, end;  // [start, end) guest bytes covered
-    bool dec;
+    bool dec, checked;
 };
 Block s_blocks[c_maxBlocks];
 uint32_t s_numBlocks;
@@ -392,10 +396,10 @@ bool anyInRange(uint32_t base, F pred) {
 }
 
 // An instruction that may leave its block BEFORE it runs, at runtime.
-bool mayExitBefore(uint8_t op) {
+bool mayExitBefore(uint8_t op, bool dyn) {
     if (!c_hasIo) return false;
     const uint8_t k = s_kind[op];
-    return isIndexed(s_mode[op]) && (isReadKind(k) || isWriteKind(k) || isRmwKind(k));
+    return (isIndexed(s_mode[op]) || dyn) && (isReadKind(k) || isWriteKind(k) || isRmwKind(k));
 }
 
 // --------------------------------------------------------------------------
@@ -673,9 +677,10 @@ struct Insn {
     uint32_t pc;
     uint32_t operand;
     uint8_t op, len;
+    bool dyn;  // the operand is self-modified: read it when the instruction runs
 };
 
-enum StubKind : uint8_t { ST_SIDE, ST_SMC_CONST, ST_SMC_DYN, ST_SMC_STACK, ST_SLOW, ST_IRQ, ST_BUS_R, ST_BUS_W, ST_WRITE };
+enum StubKind : uint8_t { ST_SIDE, ST_SMC_CONST, ST_SMC_DYN, ST_SMC_STACK, ST_SLOW, ST_IRQ, ST_BUS_R, ST_BUS_W, ST_WRITE, ST_BUDGET };
 
 struct Stub {
     uint32_t branchAt;
@@ -685,17 +690,17 @@ struct Stub {
     uint8_t kind;
     bool trap;
     uint32_t ea;
-    // ST_BUS_R/W: the register loaded or stored, how the page-cross penalty of
-    // a read is found, the cycles after this instruction, and where the block
-    // continues. ea is the address when it is constant.
+    // ST_BUS_R/W: the register loaded or stored, the index register if a read
+    // can cross a page from its base in T4, the cycles after this instruction,
+    // and where the block continues. The block itself still takes the penalty
+    // from the budget there if owes is set. ea is the address when constant.
     int8_t reg;
-    uint8_t penalty;
+    uint8_t index;
+    bool owes;
     uint8_t insn;
     int32_t after;
     uint32_t resume;
 };
-
-enum : uint8_t { PEN_NONE, PEN_INDY, PEN_INDEXED };
 
 struct Translator {
     Emitter e;
@@ -703,8 +708,8 @@ struct Translator {
     uint8_t* mem;
     Insn ins[c_maxInsns];
     uint8_t liveAfter[c_maxInsns];
-    int32_t suffix[c_maxInsns];
-    Stub stubs[c_maxInsns * 3 + 4];
+    int32_t suffix[c_maxInsns];  // cycles already taken from the budget for later instructions
+    Stub stubs[c_maxInsns * 4 + 4];
     int numStubs = 0;
     NzLoc nz = NZ_MAT;
     int cur = 0;
@@ -799,7 +804,8 @@ struct Translator {
         s.trap = false;
         s.ea = 0;
         s.reg = -1;
-        s.penalty = PEN_NONE;
+        s.index = ZERO;
+        s.owes = false;
         s.after = suffix[cur];
         s.insn = cur;
         s.resume = 0;
@@ -849,13 +855,14 @@ struct Translator {
             slowStub(e.bne(T0, ZERO));
             return nullptr;
         }
-        if ((mode == M_ABSX || mode == M_ABSY) && !anyInRange(in.operand, [](uint32_t a) { return !JBus::direct(a); })) {
+        const bool known = (mode == M_ABSX || mode == M_ABSY) && !in.dyn;
+        if (known && !anyInRange(in.operand, [](uint32_t a) { return !JBus::direct(a); })) {
             return nullptr;
         }
         loadSlowMap(T1);
         e.srl(T0, T2, 12);
         e.srlv(T1, T1, T0);
-        if (mode == M_ABSX || mode == M_ABSY) {
+        if (known) {
             if (in.operand < 2 || in.operand > 0xff00) {
                 e.sltiu(T0, T2, 2);
                 e.or_(T1, T1, T0);
@@ -875,9 +882,10 @@ struct Translator {
         return nullptr;
     }
 
-    void indyPenalty() {
+    // The base address is in T4.
+    void crossPenalty(int index) {
         e.andi(T5, T4, 0xff);
-        e.addu(T5, T5, rY);
+        e.addu(T5, T5, index);
         e.srl(T5, T5, 8);
         e.subu(rCYC, rCYC, T5);
     }
@@ -888,6 +896,21 @@ struct Translator {
         const Insn& in = ins[cur];
         const uint8_t mode = s_mode[in.op];
         const uint32_t v = in.operand;
+        if (in.dyn) {
+            if (mode == M_IMM) {
+                e.lbu(dst, memOff(in.pc + 1), rMEM);
+                return;
+            }
+            const int index = mode == M_ABSX ? rX : mode == M_ABSY ? rY : ZERO;
+            dynAddr(index);
+            Stub* c = c_hasIo ? ioCheck(dst) : nullptr;
+            if (c) c->index = index;
+            if (index != ZERO) crossPenalty(index);
+            e.addu(T1, T2, rMEM);
+            e.lbu(dst, memOff(0), T1);
+            if (c) c->resume = e.here();
+            return;
+        }
         switch (mode) {
             case M_IMM:
                 e.ori(dst, ZERO, v);
@@ -918,8 +941,10 @@ struct Translator {
                     e.ori(T2, ZERO, v);
                     e.addu(T2, T2, r);
                     if (v > 0xff00) e.andi(T2, T2, 0xffff);
+                    e.ori(T4, ZERO, v);
                     Stub* c = ioCheck(dst);
-                    if (c) c->penalty = PEN_INDEXED;
+                    if (c) c->index = r;
+                    if (c) c->owes = true;
                     e.addu(T1, T2, rMEM);
                     e.lbu(dst, memOff(0), T1);
                     if (c) c->resume = e.here();
@@ -951,14 +976,29 @@ struct Translator {
                 Stub* c = nullptr;
                 if (c_hasIo) {
                     c = ioCheck(dst);
-                    if (c) c->penalty = PEN_INDY;
-                    indyPenalty();
+                    if (c) c->index = rY;
+                    crossPenalty(rY);
                 }
                 e.addu(T1, T2, rMEM);
                 e.lbu(dst, memOff(0), T1);
                 if (c) c->resume = e.here();
                 break;
             }
+        }
+    }
+
+    // A self-modified absolute address, plus an index: base in T4, sum in T2.
+    void dynAddr(int index) {
+        const uint32_t at = ins[cur].pc + 1;
+        e.lbu(T4, memOff(at), rMEM);
+        e.lbu(T5, memOff(at + 1), rMEM);
+        e.sll(T5, T5, 8);
+        e.or_(T4, T4, T5);
+        if (index == ZERO) {
+            e.move(T2, T4);
+        } else {
+            e.addu(T2, T4, index);
+            e.andi(T2, T2, 0xffff);
         }
     }
 
@@ -982,7 +1022,7 @@ struct Translator {
         e.or_(T4, T4, T5);
         e.addu(T2, T4, rY);
         e.andi(T2, T2, 0xffff);
-        if (penalty) indyPenalty();
+        if (penalty) crossPenalty(rY);
     }
 
     // Compute the effective address of a write (or read-modify-write). Returns
@@ -991,6 +1031,10 @@ struct Translator {
         const Insn& in = ins[cur];
         const uint8_t mode = s_mode[in.op];
         const uint32_t v = in.operand;
+        if (in.dyn) {
+            dynAddr(mode == M_ABSX ? rX : mode == M_ABSY ? rY : ZERO);
+            return false;
+        }
         switch (mode) {
             case M_ZP:
             case M_ABS:
@@ -1117,7 +1161,7 @@ struct Translator {
 
     void compare(int reg) {
         const Insn& in = ins[cur];
-        if (s_mode[in.op] == M_IMM) {
+        if (s_mode[in.op] == M_IMM && !in.dyn) {
             if (cLive()) {
                 e.sltiu(rC, reg, in.operand);
                 e.xori(rC, rC, 1);
@@ -1253,7 +1297,7 @@ struct Translator {
         const Insn& in = ins[cur];
         const uint8_t op = in.op;
         const uint8_t kind = s_kind[op];
-        const bool imm = s_mode[op] == M_IMM;
+        const bool imm = s_mode[op] == M_IMM && !in.dyn;
         switch (kind) {
             case K_LDA:
                 loadOperand(rA);
@@ -1456,6 +1500,12 @@ struct Translator {
                 dGuard();
                 return true;
             case 0x4c:
+                if (in.dyn) {
+                    dynAddr(ZERO);
+                    materialize(e, nz);
+                    chainDynamic(e, T4);
+                    return false;
+                }
                 if (in.operand == in.pc) {
                     materialize(e, nz);
                     exitWith(e, in.pc, EXIT_TRAP);
@@ -1482,8 +1532,13 @@ struct Translator {
                 e.ori(T4, ZERO, ret & 0xff);
                 pushNoCheck(T4);
                 stackCheck(in.operand);
+                if (in.dyn) dynAddr(ZERO);
                 materialize(e, nz);
-                chainStatic(e, in.operand);
+                if (in.dyn) {
+                    chainDynamic(e, T4);
+                } else {
+                    chainStatic(e, in.operand);
+                }
                 return false;
             }
             case 0x60:
@@ -1555,7 +1610,7 @@ struct Translator {
             e.lui(AT, (mapped + 0x8000) >> 16);
             e.lbu(T0, (int16_t)(mapped & 0xffff), AT);
             uint32_t unmapped = e.beq(T0, ZERO);
-            if (s.penalty == PEN_INDY) indyPenalty();
+            if (s.index != ZERO && !s.owes) crossPenalty(s.index);
             const uint32_t color = (uint32_t)JBus::colorRam();
             e.andi(T0, T2, 0x3ff);
             e.lui(AT, (color + 0x8000) >> 16);
@@ -1571,16 +1626,9 @@ struct Translator {
             e.patch(notColor, e.here());
             e.patch(unmapped, e.here());
         }
-        if (s.penalty == PEN_INDY) indyPenalty();
+        if (s.index != ZERO) crossPenalty(s.index);
         e.addiu(T1, rCYC, s.after);
-        if (s.penalty == PEN_INDEXED) {
-            // The block takes it from the budget after the load; the address
-            // wrapped its low byte exactly when that is below the index.
-            const Insn& in = ins[s.insn];
-            e.addiu(T5, s_mode[in.op] == M_ABSX ? rX : rY, in.operand & 0xff);
-            e.srl(T5, T5, 8);
-            e.subu(T1, T1, T5);
-        }
+        if (s.owes) e.addu(rCYC, rCYC, T5);
         if (read) {
             e.jal(s_readThunk);
             e.move(s.reg, V0);
@@ -1631,6 +1679,9 @@ struct Translator {
                 case ST_IRQ:
                     exitWith(e, s.pc, EXIT_IRQ);
                     break;
+                case ST_BUDGET:
+                    exitWith(e, s.pc, EXIT_BUDGET);
+                    break;
                 case ST_WRITE:
                     exitWith(e, s.pc, EXIT_WRITE);
                     break;
@@ -1653,7 +1704,7 @@ struct Translator {
 Translator s_tr;
 
 void setBits(uint32_t start, uint32_t end) {
-    for (uint32_t a = start; a < end; a++) s_codeBits[a >> 3] |= 1u << (a & 7);
+    for (uint32_t a = start; a < end; a++) s_codeBits[a >> 3] |= (1u << (a & 7)) & ~s_smcHist[a >> 3];
 }
 
 void recomputeStackFlag() {
@@ -1664,6 +1715,7 @@ void recomputeStackFlag() {
 
 void flushAll() {
     for (uint32_t i = 0; i < 65536; i++) s_table[i] = s_tableD[i] = nullptr;
+    for (uint32_t i = 0; i < 65536; i++) s_checked[i] = 0;
     for (uint32_t i = 0; i < sizeof(s_codeBits); i++) s_codeBits[i] = 0;
     s_numBlocks = 0;
     s_arenaUsed = s_arenaBase;
@@ -1679,7 +1731,11 @@ void killRange(uint32_t lo, uint32_t hi) {
     for (uint32_t i = 0; i < s_numBlocks; i++) {
         Block& b = s_blocks[i];
         if (b.start < hi && b.end > lo) {
-            (b.dec ? s_tableD : s_table)[b.start] = nullptr;
+            if (b.checked) {
+                for (uint32_t a = b.start; a < b.end; a++) s_checked[a] = 0;
+            } else {
+                (b.dec ? s_tableD : s_table)[b.start] = nullptr;
+            }
             s_hot[b.start] = 0;
             s_hotD[b.start] = 0;
             s_stats.blocksKilled++;
@@ -1728,7 +1784,7 @@ Stop stepOne(State& st) {
 // a read-modify-write or a jump through I/O, or a write to $00 or $01, which can
 // change what the rest of the block should be.
 bool staticSlow(const Insn& in) {
-    if (!c_hasIo) return false;
+    if (!c_hasIo || in.dyn) return false;
     const uint8_t k = s_kind[in.op];
     const uint8_t mode = s_mode[in.op];
     if (in.op == 0x6c) return JBus::isIo(in.operand) || JBus::isIo((in.operand & 0xff00) | ((in.operand + 1) & 0xff));
@@ -1738,7 +1794,7 @@ bool staticSlow(const Insn& in) {
     return false;
 }
 
-void* compile(State& st, uint32_t start, bool dec) {
+void* compile(State& st, uint32_t start, bool dec, bool checked = false) {
     Translator& t = s_tr;
     uint8_t* mem = st.mem;
 
@@ -1761,7 +1817,9 @@ void* compile(State& st, uint32_t start, bool dec) {
         if (pc + len > 0x10000) break;
         // Neither of these changes while the block start stays hot, so a start
         // that fails on them is single-stepped instead of retried.
-        if (smcTouched(pc, len)) {
+        const uint8_t mode = s_mode[op];
+        const bool dyn = len > 1 && smcTouched(pc + 1, len - 1);
+        if (smcTouched(pc, 1) || (dyn && mode != M_IMM && mode != M_ABS && mode != M_ABSX && mode != M_ABSY)) {
             if (n == 0) s_failSlow = true;
             break;
         }
@@ -1774,6 +1832,7 @@ void* compile(State& st, uint32_t start, bool dec) {
         in.pc = pc;
         in.op = op;
         in.len = len;
+        in.dyn = dyn;
         in.operand = len == 2 ? mem[pc + 1] : len == 3 ? (mem[pc + 1] | (mem[pc + 2] << 8)) : 0;
         if (staticSlow(in)) {
             if (n == 0) s_failSlow = true;
@@ -1813,7 +1872,7 @@ void* compile(State& st, uint32_t start, bool dec) {
     // Cycle totals.
     int32_t total = 0;
     for (int i = n - 1; i >= 0; i--) {
-        t.suffix[i] = total;
+        t.suffix[i] = checked ? 0 : total;
         total += c_cycles[t.ins[i].op];
     }
 
@@ -1822,14 +1881,14 @@ void* compile(State& st, uint32_t start, bool dec) {
     for (int i = n - 1; i >= 0; i--) {
         uint8_t op = t.ins[i].op;
         uint8_t after = live | (mayExit(op) ? 3 : 0);
-        if (i == n - 1) after = 3;
+        if (i == n - 1 || checked) after = 3;
         t.liveAfter[i] = after;
         live = (after & ~flagWrites(op)) | flagReads(op);
-        if (mayExitBefore(op)) live = 3;
+        if (mayExitBefore(op, t.ins[i].dyn)) live = 3;
     }
 
     // Room: generous worst case per instruction.
-    const uint32_t need = (uint32_t)n * 96 + 64;
+    const uint32_t need = (uint32_t)n * 110 + 64;
     if (s_arenaUsed + need > c_arenaWords || s_numBlocks >= c_maxBlocks) {
         flushAll();
     }
@@ -1846,17 +1905,33 @@ void* compile(State& st, uint32_t start, bool dec) {
     // Entry: D check (redirect to the D = 1 translation), then the budget. A
     // D = 1 translation is only ever entered through that redirect.
     uint32_t decBranch = 0;
-    const bool entryCheck = entryDec && !dec;
+    const bool entryCheck = entryDec && !dec && !checked;
     if (entryCheck) {
         e.andi(T0, rP, 0x08);
         decBranch = e.bne(T0, ZERO);
     }
-    e.addiu(rCYC, rCYC, -total);
-    uint32_t budBranch = e.bltz(rCYC);
+    uint32_t budBranch = 0;
+    if (!checked) {
+        e.addiu(rCYC, rCYC, -total);
+        budBranch = e.bltz(rCYC);
+    }
 
     bool open = true;
     for (int i = 0; i < n && open; i++) {
         t.cur = i;
+        if (checked) {
+            const Insn& in = t.ins[i];
+            materialize(e, t.nz);
+            t.nz = NZ_MAT;
+            e.settle();
+            while ((s_arenaUsed + e.pos) % c_checkedUnit) e.nop();
+            if (!s_checked[in.pc]) s_checked[in.pc] = (s_arenaUsed + e.pos) / c_checkedUnit;
+            const int32_t cycles = c_cycles[in.op];
+            e.emit(Enc::blez(Emitter::g(rCYC), 0), Emitter::m(rCYC));
+            const uint32_t at = e.pos - 1;
+            e.addiu(rCYC, rCYC, -cycles);
+            t.addStub(at, ST_BUDGET, in.pc, cycles);
+        }
         open = t.insn();
     }
     if (open) {
@@ -1868,9 +1943,11 @@ void* compile(State& st, uint32_t start, bool dec) {
         e.patch(decBranch, e.here());
         emitChainJump(e, s_tableD, start, EXIT_DECIMAL);
     }
-    e.patch(budBranch, e.here());
-    e.addiu(rCYC, rCYC, total);
-    exitWith(e, start, EXIT_BUDGET);
+    if (!checked) {
+        e.patch(budBranch, e.here());
+        e.addiu(rCYC, rCYC, total);
+        exitWith(e, start, EXIT_BUDGET);
+    }
 
     t.emitStubs();
     e.settle();
@@ -1884,9 +1961,10 @@ void* compile(State& st, uint32_t start, bool dec) {
     b.start = start;
     b.end = end;
     b.dec = dec;
+    b.checked = checked;
     setBits(start, end);
     recomputeStackFlag();
-    (dec ? s_tableD : s_table)[start] = code;
+    if (!checked) (dec ? s_tableD : s_table)[start] = code;
 #ifdef JIT_DUMP
     if (start == JIT_DUMP) {
         ramsyscall_printf("DUMP %04x dec=%d n=%d words=%u\n", start, dec ? 1 : 0, n, e.pos);
@@ -1940,22 +2018,30 @@ m6502::Stop m6502jit::run(State& st, uint32_t budget) {
     const uint32_t limit = st.cycles + budget;
     s_limit = limit;
     s_state = &st;
-    bool forceInterp = false;
+    // Whether execution got to st.pc other than by a jump, so that this may be
+    // the middle of a translated block, and whether that block did not fit.
+    bool resumed = true, noFit = false;
     while ((int32_t)(limit - st.cycles) > 0) {
         const uint32_t pc = st.pc;
-        void* b = forceInterp ? nullptr : s_table[pc];
-        if (!b && !forceInterp && pc >= 0x200 && s_hot[pc] != c_noTranslate) {
-            // A start inside translated code is a resume point (after an
-            // interrupt or a budget exit). Compiling each one duplicates the
-            // block it lands in, so it has to be visited more often first.
+        void* b = noFit ? nullptr : s_table[pc];
+        if (!b && pc >= 0x200 && s_hot[pc] != c_noTranslate) {
             const uint32_t covered = (s_codeBits[pc >> 3] >> (pc & 7)) & 1;
-            if (++s_hot[pc] >= (covered ? c_thresholdCovered : c_threshold)) {
+            if (noFit || (resumed && covered)) {
+                if (!st.d) {
+                    if (!s_checked[pc]) {
+                        compile(st, pc, false, true);
+                        if (s_failSlow) s_hot[pc] = c_noTranslate;
+                    }
+                    if (s_checked[pc]) b = &s_arena[s_checked[pc] * c_checkedUnit];
+                }
+            } else if (++s_hot[pc] >= c_threshold) {
                 s_hot[pc] = 0;
                 b = compile(st, pc, false);
                 if (!b && s_failSlow) s_hot[pc] = c_noTranslate;
             }
         }
-        forceInterp = false;
+        resumed = true;
+        noFit = false;
         if (b) {
             st.budget = (int32_t)(limit - st.cycles);
             s_stopReq = false;
@@ -1965,10 +2051,11 @@ m6502::Stop m6502jit::run(State& st, uint32_t budget) {
             switch (st.reason) {
                 case EXIT_CHAIN:
                     s_stats.exitsChain++;
+                    resumed = false;
                     break;
                 case EXIT_BUDGET:
                     s_stats.exitsBudget++;
-                    forceInterp = true;
+                    noFit = true;
                     break;
                 case EXIT_DECIMAL:
                     s_stats.exitsDecimal++;
@@ -1976,7 +2063,7 @@ m6502::Stop m6502jit::run(State& st, uint32_t budget) {
                         s_hotD[st.pc] = 0;
                         if (compile(st, st.pc, true)) break;
                     }
-                    forceInterp = true;
+                    noFit = true;
                     break;
                 case EXIT_SMC:
                     s_stats.exitsSmc++;
@@ -2025,6 +2112,7 @@ m6502::Stop m6502jit::run(State& st, uint32_t budget) {
         s_stopReq = false;
         Stop w = m6502::run<true, true, SBus>(st, limit - st.cycles);
         s_stats.interpCycles += st.cycles - c0;
+        resumed = false;
         if (w == Stop::Smc) {
             invalidate(st.dirty - 1);
             if (s_stopReq) return Stop::Budget;
