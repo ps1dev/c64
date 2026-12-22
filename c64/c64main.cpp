@@ -265,6 +265,8 @@ void C64Scene::frame() {
             render::stats().dropped);
         ramsyscall_printf("C64 WORST frame %u: emu %u us, total %u us; %u of %u frames over 16.65 ms\n", s_maxFrame,
                           s_maxEmu * 6356 / 100, maxUs, s_over, s_frames);
+        ramsyscall_printf("C64 IDLE: %u trials, %u loops, %u resumed, %u cycles\n", c64::idleStats().trials, c64::idleStats().found,
+                          c64::idleStats().resumed, c64::idleStats().skipped);
         ramsyscall_printf("C64 SID: %u slices late, %u skipped\n", sid::outStats().starved, sid::outStats().skipped);
         s_over = 0;
         if (s_jit) {

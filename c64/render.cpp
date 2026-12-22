@@ -64,7 +64,7 @@ inline uint32_t rgb24(uint32_t color) {
 // The frame's primitives, as a DMA list laid out in drawing order. Frame N's
 // list is being sent while frame N + 1 builds the other one.
 constexpr uint32_t c_listWords = 24 * 1024;
-constexpr uint32_t c_nodeWords = 14;  // what the GPU's FIFO takes at once
+constexpr uint32_t c_nodeWords = 15;  // what the GPU's FIFO takes at once
 uint32_t s_list[2][c_listWords];
 uint32_t s_parity;
 uint32_t* s_node;  // header of the open node
@@ -139,7 +139,7 @@ constexpr uint32_t c_sets = 8;
 struct CharSet {
     uint32_t addr;
     uint32_t used;  // frame it was last drawn with
-    uint32_t blank[8];
+    uint8_t blank[256];
     uint32_t data[512];
 };
 CharSet s_sets[c_sets];
@@ -202,12 +202,7 @@ uint32_t findSet(uint32_t addr) {
         if (w0 == s.data[c * 2] && w1 == s.data[c * 2 + 1]) continue;
         s.data[c * 2] = w0;
         s.data[c * 2 + 1] = w1;
-        const uint32_t bit = 1u << (c & 31);
-        if (w0 | w1) {
-            s.blank[c >> 5] &= ~bit;
-        } else {
-            s.blank[c >> 5] |= bit;
-        }
+        s.blank[c] = (w0 | w1) == 0;
         s_changed[changed++] = c;
     }
     if (changed > 180) {
@@ -435,7 +430,7 @@ void drawStrip(const Strip& t, uint32_t from, uint32_t to, bool front) {
         for (uint32_t i = from; i < to; i++, vc++, xy += 8) {
             const uint32_t set = t.set[(vc >> 8) - first];
             const uint32_t glyph = vc & 255, hi = codes[i] >> 4, lo = codes[i] & 15;
-            const bool blank = (s_sets[set].blank[glyph >> 5] >> (glyph & 31)) & 1;
+            const bool blank = s_sets[set].blank[glyph];
             const uint32_t v = setV(set) + t.rc;
             if (blank && (front || t.mode == Strip::MultiBitmap)) continue;
             setPage(setPageWord(set));
@@ -447,7 +442,7 @@ void drawStrip(const Strip& t, uint32_t from, uint32_t to, bool front) {
         }
         return;
     }
-    const uint32_t* blank = s_sets[t.set[0]].blank;
+    const uint8_t* const blank = s_sets[t.set[0]].blank;
     setPage(setPageWord(t.set[0]));
     const uint32_t v = setV(t.set[0]) + t.rc;
     if (t.mode == Strip::Extended) {
@@ -457,17 +452,45 @@ void drawStrip(const Strip& t, uint32_t from, uint32_t to, bool front) {
         }
         return;
     }
+    // Most of a frame goes through here, so everything that depends on the colour
+    // is worked out once, and the primitives are written without emit().
+    uint32_t look[16];
     const uint32_t multi = front ? clutFront(t.bg[2], 0) : clut3(t.bg[1], t.bg[2], 0);
-    for (uint32_t i = from; i < to; i++, xy += 8) {
-        const uint32_t code = codes[i];
-        if ((blank[code >> 5] >> (code & 31)) & 1) continue;
-        const uint32_t color = colors[i];
-        if (t.mode == Strip::Multi && (color & 8)) {
-            cell(multi + (color & 7), v + 64, code);
+    for (uint32_t c = 0; c < 16; c++) {
+        if (t.mode != Strip::Multi) {
+            look[c] = (clut3(c, 0, 0) << 16) | (v << 8);
+        } else if (c & 8) {
+            look[c] = ((multi + (c & 7)) << 16) | ((v + 64) << 8);
         } else {
-            cell(clut3(t.mode == Strip::Multi ? color & 7 : color, 0, 0), v, code);
+            look[c] = (clut3(c, 0, 0) << 16) | (v << 8);
         }
     }
+    if (s_at + 40 * 5 >= s_end) {
+        s_stats.dropped += to - from;
+        return;
+    }
+    closeNode();
+    // A whole character has a shorter command of its own.
+    const uint32_t words = t.lines == 8 ? 3 : 4;
+    const uint32_t command = t.lines == 8 ? 0x75808080 : 0x65808080;
+    uint32_t* p = s_at;
+    uint32_t* full = p + c_nodeWords - words;
+    for (uint32_t i = from; i < to; i++, xy += 8) {
+        const uint32_t code = codes[i];
+        if (blank[code]) continue;
+        if (p > full) {
+            s_at = p;
+            closeNode();
+            p = s_at;
+            full = p + c_nodeWords - words;
+        }
+        p[0] = command;
+        p[1] = xy;
+        p[2] = look[colors[i]] | ((code & 0xe0) << 6) | ((code & 31) << 3);
+        if (words == 4) p[3] = wh;
+        p += words;
+    }
+    s_at = p;
 }
 
 uint16_t s_slotOf[c64::c_maxSpriteSegs];
@@ -689,7 +712,7 @@ void render::init(psyqo::GPU& gpu, const uint8_t* chargen) {
     for (uint32_t i = 0; i < c_sets; i++) {
         s_sets[i].addr = ~0u;
         // Nothing drawn yet, as an empty set.
-        for (auto& w : s_sets[i].blank) w = ~0u;
+        for (auto& b : s_sets[i].blank) b = 1;
     }
 }
 

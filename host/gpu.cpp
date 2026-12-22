@@ -38,7 +38,7 @@ void psyqo::GPU::uploadToVRAM(const uint16_t* data, Rect r) {
 void psyqo::GPU::list(const uint32_t* first, const uint32_t* last) {
     for (const uint32_t* n = first;;) {
         const uint32_t count = *n >> 24;
-        if (count > 14) {
+        if (count > 15) {
             fprintf(stderr, "node of %u words\n", count);
             exit(1);
         }
@@ -60,7 +60,7 @@ void psyqo::GPU::word(uint32_t w) {
     }
     m_cmd[m_have++] = w;
     const uint32_t op = m_cmd[0] >> 24;
-    const uint32_t need = op == 0x01 || op == 0xe1 ? 1 : op == 0x60 || op == 0xa0 ? 3 : op == 0x65 ? 4 : 0;
+    const uint32_t need = op == 0x01 || op == 0xe1 ? 1 : op == 0x60 || op == 0x75 || op == 0xa0 ? 3 : op == 0x65 ? 4 : 0;
     if (!need) {
         fprintf(stderr, "command %08x\n", w);
         exit(1);
@@ -68,7 +68,8 @@ void psyqo::GPU::word(uint32_t w) {
     if (m_have < need) return;
     m_have = 0;
     if (op == 0xe1) m_page = w;
-    if (op == 0x60 || op == 0x65) draw(op == 0x65);
+    if (op == 0x75) m_cmd[3] = 8 << 16 | 8;
+    if (op == 0x60 || op == 0x65 || op == 0x75) draw(op != 0x60);
     if (op == 0xa0) {
         m_cx = m_cmd[1] & 0xffff;
         m_cy = m_cmd[1] >> 16;
