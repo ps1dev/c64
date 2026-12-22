@@ -158,6 +158,9 @@ void C64Scene::start(StartReason) {
     m_pad.initialize();
     c64::reset({c_basic, c_kernal, c_chargen});
     m6502jit::init(c64::g_cpu);
+#ifdef C64_NOIDLE
+    c64::enableIdleSkip(false);
+#endif
 #ifdef C64_INTERP
     setCore(false);
 #else
@@ -300,6 +303,9 @@ void C64Scene::frame() {
         s_maxFrame = c64::g_frame;
     }
     if (total > 262) s_over++;
+#ifdef C64_SAMPLE
+    sid::sampled(total >= C64_SAMPLE);
+#endif
 #ifdef C64_SPIKES
     // Every slow frame, kept and printed with the report.
     {
@@ -373,13 +379,16 @@ void C64Scene::frame() {
         s_spikes = 0;
 #endif
         s_over = 0;
+#ifdef C64_SAMPLE
+        sid::printSamples();
+#endif
         if (s_jit) {
             const auto& js = m6502jit::stats();
             ramsyscall_printf(
                 "C64 JIT: compiled %u failed %u words %u chain %u budget %u slow %u write %u irq %u smc %u steps %u interpBlocks %u "
-                "interpCycles %u rangeFlushes %u flushes %u killed %u\n",
+                "interpCycles %u rangeFlushes %u flushes %u killed %u evicted %u\n",
                 js.compiled, js.compileFailed, js.codeWords, js.exitsChain, js.exitsBudget, js.exitsSlow, js.exitsWrite, js.exitsIrq,
-                js.exitsSmc, js.singleSteps, js.interpBlocks, js.interpCycles, js.rangeFlushes, js.flushes, js.blocksKilled);
+                js.exitsSmc, js.singleSteps, js.interpBlocks, js.interpCycles, js.rangeFlushes, js.flushes, js.blocksKilled, js.evicted);
         }
         s_sumBuild = s_sumEmu = s_sumTotal = s_maxTotal = s_frames = s_vsyncs = 0;
 #if !defined(C64_INTERP) && !defined(C64_JIT_ONLY)

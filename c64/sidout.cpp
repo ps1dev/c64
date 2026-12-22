@@ -56,23 +56,14 @@ sid::OutStats s_stats;
 constexpr uint32_t c_period = 17700;
 
 #ifdef C64_SAMPLE
-// Where the program is, sampled 32 times a frame. The addresses are 32 bytes
-// apart and the counts go to the TTY from time to time.
-constexpr uint32_t c_sampleRate = 8;
-uint16_t s_samples[4096];
-uint32_t s_sampled, s_elsewhere;
-constexpr uint32_t c_ring = 6000;
-uint32_t s_code[c_ring], s_codes;  // samples in RAM past the text, for blocks
+// Where the program is, sampled 64 times a frame. Only frames that took C64_SAMPLE
+// scanlines or more are kept, and printSamples() prints them.
+constexpr uint32_t c_sampleRate = 16;
+constexpr uint32_t c_ring = 2400;
+uint32_t s_code[c_ring], s_codes, s_kept;
 void sample() {
     const uint32_t pc = *reinterpret_cast<uint32_t*>(**reinterpret_cast<uint32_t**>(0x108) + 8 + 32 * 4);
-    const uint32_t at = ((pc & 0x1fffff) - 0x10000) / 32;
-    s_sampled++;
-    if (at < 4096) {
-        s_samples[at]++;
-    } else {
-        s_elsewhere++;
-        if (s_codes < c_ring && (pc & 0x1fffff) < 0x1fff00 && (s_sampled & 3) == 0) s_code[s_codes++] = pc & 0x1fffff;
-    }
+    if (s_codes < c_ring) s_code[s_codes++] = pc & 0x1fffff;
 }
 #else
 constexpr uint32_t c_sampleRate = 1;
@@ -223,25 +214,26 @@ void sid::start() {
     syscall_setTimerAutoAck(2, 1);
 }
 
-void sid::play() {
 #ifdef C64_SAMPLE
-    if (s_sampled > 90000) {
-        ramsyscall_printf("C64 SAMPLES %u, not in the program text %u\n", s_sampled, s_elsewhere);
-        for (uint32_t i = 0; i < 4096; i++) {
-            if (s_samples[i] > 60) ramsyscall_printf("P %08x %u\n", 0x80010000 + i * 32, s_samples[i]);
-            s_samples[i] = 0;
-        }
-        // Those, and where each translated block is.
-        void* const* table = c64::g_cpu.table;
-        for (uint32_t p = 0; p < 65536; p++) {
-            if (table[p]) ramsyscall_printf("T%04x%06x\n", p, reinterpret_cast<uint32_t>(table[p]) & 0x1fffff);
-        }
-        for (uint32_t i = 0; i < s_codes; i++) ramsyscall_printf("B%06x%c", s_code[i], (i & 7) == 7 ? '\n' : ' ');
-        ramsyscall_printf("\nC64 SAMPLES end, %u of them\n", s_codes);
-        s_codes = 0;
-        s_sampled = s_elsewhere = 0;
+void sid::sampled(bool keep) {
+    if (keep) s_kept = s_codes;
+    s_codes = s_kept;
+}
+
+void sid::printSamples() {
+    ramsyscall_printf("C64 SAMPLES %u\n", s_kept);
+    for (uint32_t i = 0; i < s_kept; i++) ramsyscall_printf("B%06x%c", s_code[i], (i & 7) == 7 ? '\n' : ' ');
+    // And where each translated block is.
+    void* const* table = c64::g_cpu.table;
+    for (uint32_t p = 0; p < 65536; p++) {
+        if (table[p]) ramsyscall_printf("T%04x%06x\n", p, reinterpret_cast<uint32_t>(table[p]) & 0x1fffff);
     }
+    ramsyscall_printf("C64 SAMPLES end\n");
+    s_codes = s_kept = 0;
+}
 #endif
+
+void sid::play() {
     const uint32_t head = s_head;
     // With the queue full the interrupt has stopped. The frame is dropped.
     static Slice s_dropped[c_slices];
