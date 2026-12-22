@@ -33,6 +33,7 @@ c64main.o c64main.dep: roms.h
 # https://github.com/maciejmalecki/trex64), fetched from its release.
 ifeq ($(GAME),trex)
 PRG = trex
+CPPFLAGS += -DC64_GAME
 trex.zip:
 	curl -sSLf -o $@ https://github.com/maciejmalecki/trex64/releases/download/1.0.2/trex.zip
 	echo "f3b16db9b0811041f42f64503ff2abe253d9a53f93e296cbbd33792ccaed958a  $@" | sha256sum -c -

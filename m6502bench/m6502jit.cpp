@@ -124,6 +124,8 @@ constexpr int rST = A2;   // State*
 constexpr int rP = A0;    // 0x30 | D << 3 | I << 2: the P bits that are neither lazy nor pinned elsewhere
 constexpr int rBITS = T8; // code bitmap; byte 8192 is "any code in page 1"
 constexpr int rTAB = T9;  // block table
+constexpr int rIDX = A3;  // rMEM plus rX or rY, within a block
+constexpr int rCOL = A1;  // the high half of the colour RAM's address plus rX or rY, within a block
 
 // EXIT_SLOW leaves before an instruction the translation cannot do (a
 // read-modify-write on I/O, a bank change) so the interpreter runs just that
@@ -172,6 +174,21 @@ bool s_failSlow;
 // immediate or an absolute address made of them is read from memory each time,
 // and they no longer count as covered. Blocks stop at any other use of them.
 uint8_t s_smcHist[8192];
+
+// Pages that have ever held translated code, and pages that translated code
+// stores to without looking whether there is any. The second kind is only made
+// of pages that are not of the first, and when code turns up on one of them,
+// everything is translated again.
+uint32_t s_codePages[8], s_openPages[8];
+bool testPages(const uint32_t* set, uint32_t lo, uint32_t hi) {
+    for (uint32_t p = lo >> 8; p <= hi >> 8; p++) {
+        if ((set[(p & 255) >> 5] >> (p & 31)) & 1) return true;
+    }
+    return false;
+}
+void addPages(uint32_t* set, uint32_t lo, uint32_t hi) {
+    for (uint32_t p = lo >> 8; p <= hi >> 8; p++) set[(p & 255) >> 5] |= 1u << (p & 31);
+}
 
 bool smcTouched(uint32_t pc, uint32_t len) {
     for (uint32_t a = pc; a < pc + len; a++) {
@@ -386,13 +403,12 @@ bool isWriteKind(uint8_t k) { return k == K_STA || k == K_STX || k == K_STY; }
 bool isRmwKind(uint8_t k) { return k >= K_INC && k <= K_ROR; }
 bool isIndexed(uint8_t m) { return m == M_ZPX || m == M_ZPY || m == M_ABSX || m == M_ABSY || m == M_INDX || m == M_INDY; }
 
-// Whether any address an indexed absolute access can reach satisfies pred.
+// Whether any address an indexed absolute access can reach satisfies pred. What
+// a bus does changes from one 4K page to the next, or at the CPU port's $00 and
+// $01, so the ends of the range stand for all of it.
 template <typename F>
 bool anyInRange(uint32_t base, F pred) {
-    for (uint32_t i = 0; i < 256; i++) {
-        if (pred((base + i) & 0xffff)) return true;
-    }
-    return false;
+    return pred(base) || pred((base + 255) & 0xffff) || (base > 0xff00 && pred(0));
 }
 
 // An instruction that may leave its block BEFORE it runs, at runtime.
@@ -828,6 +844,51 @@ struct Translator {
         return s;
     }
 
+    // The index register that rIDX or rCOL currently includes, or ZERO.
+    int idxOf = ZERO, colOf = ZERO;
+    bool ioChecked = false;  // this block has made sure that I/O is mapped
+    void forgetIndex() { idxOf = colOf = ZERO; }
+    int memIndex(int r) {
+        if (idxOf != r) e.addu(rIDX, r, rMEM);
+        idxOf = r;
+        return rIDX;
+    }
+
+    // An indexed access that can only reach the colour RAM while I/O is mapped.
+    // The caller loads or stores at the returned offset from rCOL.
+    bool colorAccess(uint32_t v, int r, int32_t& off) {
+        if (!c_hasColor || v < 0xd800 || v > 0xdb00) return false;
+        if (!ioChecked) {
+            const uint32_t mapped = (uint32_t)JBus::ioMappedFlag();
+            e.lui(AT, (mapped + 0x8000) >> 16);
+            e.lbu(T0, (int16_t)(mapped & 0xffff), AT);
+            slowStub(e.beq(T0, ZERO));
+            ioChecked = !everyEntry;
+        }
+        const uint32_t color = (uint32_t)JBus::colorRam();
+        // The offset is taken from the middle of the kilobyte's 64K, so that it
+        // fits for all of it.
+        const uint32_t base = (color + 0x8000) & 0xffff0000;
+        off = (int32_t)(color + (v & 0x3ff) - base);
+        if (off > 0x7fff) return false;
+        if (colOf != r) {
+            e.lui(rCOL, base >> 16);
+            e.addu(rCOL, rCOL, r);
+        }
+        colOf = r;
+        return true;
+    }
+    bool called = false;      // the instruction called the bus in line
+    bool everyEntry = false;  // a checked translation, entered anywhere
+
+    // The extra cycle of a read whose index carries out of the low byte.
+    void indexPenalty(uint32_t v, int r) {
+        if (!(v & 0xff)) return;
+        e.addiu(T5, r, v & 0xff);
+        e.srl(T5, T5, 8);
+        e.subu(rCYC, rCYC, T5);
+    }
+
     bool cLive() const { return liveAfter[cur] & 1; }
     bool vLive() const { return liveAfter[cur] & 2; }
     uint32_t nextPc() const { return (ins[cur].pc + ins[cur].len) & 0xffff; }
@@ -936,6 +997,7 @@ struct Translator {
                     e.ori(T2, ZERO, v);
                     e.addiu(T1, rCYC, suffix[cur]);
                     e.jal(s_readThunk);
+                    called = true;
                     e.move(dst, V0);
                     break;
                 }
@@ -953,7 +1015,11 @@ struct Translator {
             case M_ABSX:
             case M_ABSY: {
                 int r = mode == M_ABSX ? rX : rY;
-                if (c_hasIo && anyInRange(v, JBus::isIo)) {
+                int32_t off;
+                if (colorAccess(v, r, off)) {
+                    e.lbu(dst, off, rCOL);
+                    e.ori(dst, dst, 0xf0);
+                } else if (c_hasIo && anyInRange(v, JBus::isIo)) {
                     e.ori(T2, ZERO, v);
                     e.addu(T2, T2, r);
                     if (v > 0xff00) e.andi(T2, T2, 0xffff);
@@ -965,8 +1031,8 @@ struct Translator {
                     e.lbu(dst, memOff(0), T1);
                     if (c) c->resume = e.here();
                 } else if (v <= 0xff00) {
-                    e.addu(T1, r, rMEM);
-                    e.lbu(dst, memOff(v), T1);
+                    const int base = memIndex(r);
+                    e.lbu(dst, memOff(v), base);
                 } else {
                     e.ori(T2, ZERO, v);
                     e.addu(T2, T2, r);
@@ -974,9 +1040,7 @@ struct Translator {
                     e.addu(T1, T2, rMEM);
                     e.lbu(dst, memOff(0), T1);
                 }
-                e.addiu(T5, r, v & 0xff);
-                e.srl(T5, T5, 8);
-                e.subu(rCYC, rCYC, T5);
+                indexPenalty(v, r);
                 break;
             }
             case M_INDX: {
@@ -1087,12 +1151,24 @@ struct Translator {
         }
     }
 
+    // Whether a store that stays in [lo, hi] can go without a look at the code
+    // bitmap.
+    bool open(uint32_t lo, uint32_t hi) {
+        if (testPages(s_codePages, lo, hi)) return false;
+        addPages(s_openPages, lo, hi);
+        return true;
+    }
+
     // Store, then check the code bitmap. Must be the last thing an instruction
     // does, since a hit exits to the next instruction.
     void storeAt(int val, bool isConst, uint32_t ea) {
         if (isConst) {
             if (ea < 0x200) {
                 // Pages 0 and 1 are never translated, so nothing to invalidate.
+                e.sb(val, memOff(ea), rMEM);
+                return;
+            }
+            if (open(ea, ea)) {
                 e.sb(val, memOff(ea), rMEM);
                 return;
             }
@@ -1331,6 +1407,24 @@ struct Translator {
             case K_STX:
             case K_STY: {
                 uint32_t ea;
+                const uint8_t mode = s_mode[op];
+                if ((mode == M_ABSX || mode == M_ABSY) && !in.dyn) {
+                    const uint32_t v = in.operand;
+                    const int r = mode == M_ABSX ? rX : rY;
+                    const int from = kind == K_STA ? rA : kind == K_STX ? rX : rY;
+                    int32_t off;
+                    if (colorAccess(v, r, off)) {
+                        e.andi(T1, from, 0x0f);
+                        e.sb(T1, off, rCOL);
+                        return true;
+                    }
+                    if (v >= 0x200 && v <= 0xff00 && !anyInRange(v, [](uint32_t a) { return !JBus::direct(a); }) &&
+                        open(v, v + 255)) {
+                        const int base = memIndex(r);
+                        e.sb(from, memOff(v), base);
+                        return true;
+                    }
+                }
                 bool isConst = writeAddr(ea);
                 const int val = kind == K_STA ? rA : kind == K_STX ? rX : rY;
                 Stub* c = nullptr;
@@ -1340,6 +1434,7 @@ struct Translator {
                         e.addiu(T1, rCYC, suffix[cur]);
                         e.move(T0, val);
                         e.jal(s_writeThunk);
+                        called = true;
                         addStub(e.bne(V0, ZERO), ST_WRITE, nextPc(), suffix[cur]);
                         return true;
                     }
@@ -1736,6 +1831,7 @@ void flushAll() {
     for (uint32_t i = 0; i < sizeof(s_codeBits); i++) s_codeBits[i] = 0;
     s_numBlocks = 0;
     s_arenaUsed = s_arenaBase;
+    for (auto& p : s_openPages) p = 0;
     s_stats.flushes++;
 }
 
@@ -1867,6 +1963,8 @@ void* compile(State& st, uint32_t start, bool dec, bool checked = false) {
         return nullptr;
     }
     const uint32_t end = pc;
+    if (testPages(s_openPages, start, end - 1)) flushAll();
+    addPages(s_codePages, start, end - 1);
     t.n = n;
     t.dec = dec;
     t.decAfter[n] = false;
@@ -1917,6 +2015,9 @@ void* compile(State& st, uint32_t start, bool dec, bool checked = false) {
     t.e.lastLoad = -1;
     t.numStubs = 0;
     t.nz = NZ_MAT;
+    t.forgetIndex();
+    t.ioChecked = false;
+    t.everyEntry = checked;
     t.st = &st;
     t.mem = mem;
     Emitter& e = t.e;
@@ -1951,7 +2052,21 @@ void* compile(State& st, uint32_t start, bool dec, bool checked = false) {
             e.addiu(rCYC, rCYC, -cycles);
             t.addStub(at, ST_BUDGET, in.pc, cycles);
         }
+        if (checked) t.forgetIndex();
+        const int stubs = t.numStubs;
         open = t.insn();
+        // What is cached goes when its register changes, and when the bus may
+        // have been called.
+        const uint8_t op = t.ins[i].op;
+        const uint8_t k = s_kind[op];
+        if (k == K_LDX || k == K_LDY || op == 0xaa || op == 0xa8 || op == 0xba || op == 0xe8 || op == 0xca || op == 0xc8 ||
+            op == 0x88 || t.called) {
+            t.forgetIndex();
+        }
+        for (int s = stubs; s < t.numStubs; s++) {
+            if (t.stubs[s].kind == ST_BUS_R || t.stubs[s].kind == ST_BUS_W) t.forgetIndex();
+        }
+        t.called = false;
     }
     if (open) {
         materialize(e, t.nz);

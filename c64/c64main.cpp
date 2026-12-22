@@ -75,6 +75,7 @@ C64Scene g_scene;
 
 uint32_t hblanks() { return COUNTERS[1].value; }
 
+uint32_t s_late;  // frames that took more than one vsync
 uint32_t s_maxEmu, s_maxFrame, s_over;  // the worst frame, and frames over a vsync
 uint32_t s_sumBuild, s_sumEmu, s_sumTotal, s_maxTotal, s_frames, s_lastVsync, s_vsyncs;
 bool s_reportedReady;
@@ -208,6 +209,22 @@ void C64Scene::frame() {
     readPad();
     const uint32_t h0 = hblanks();
     c64::runFrame();
+#ifdef C64_STATE
+    // The machine after every frame, for host/state to print the same of.
+    if (s_startFrame) {
+        c64::settle();
+        uint32_t h = 2166136261u;
+        auto add = [&h](const void* p, uint32_t n) {
+            for (uint32_t i = 0; i < n / 4; i++) h = (h ^ static_cast<const uint32_t*>(p)[i]) * 16777619u;
+        };
+        const uint32_t s = (c64::g_cpu.s + 4) & ~3u;
+        add(c64::g_view, 256);
+        add(c64::g_view + 256 + s, 65536 - 256 - s);
+        add(c64::g_color, 1024);
+        add(&c64::g_cpu.cycles, 4);
+        ramsyscall_printf("S %u %08x\n", c64::g_frame - s_startFrame, h);
+    }
+#endif
     sid::play();
     const uint32_t h1 = hblanks();
 #ifndef NODRAW
@@ -228,6 +245,7 @@ void C64Scene::frame() {
     s_frames++;
     const uint32_t vs = g.getFrameCount();
     s_vsyncs += vs - s_lastVsync;
+    if (vs - s_lastVsync > 1) s_late++;
     s_lastVsync = vs;
 
     if (!s_reportedReady && screenHas("READY.")) {
@@ -241,7 +259,8 @@ void C64Scene::frame() {
         ramsyscall_printf("C64: started prg (%u bytes) at %04x, guest frame %u\n", c_prg_len, C64_PRG, c64::g_frame);
 #endif
     }
-#ifdef C64_PRG
+#if defined(C64_PRG) && !defined(C64_GAME)
+    // The test programs say so when they have finished.
     static bool s_reportedDone;
     if (s_reportedReady && !s_reportedDone && screenHas("DONE")) {
         s_reportedDone = true;
@@ -263,8 +282,9 @@ void C64Scene::frame() {
             avgTotUs / 1000, avgTotUs % 1000, maxUs / 1000, maxUs % 1000, s_frames, s_vsyncs, c64::stats().irqs,
             c64::stats().badLines, c64::stats().illegal, render::stats().words, render::stats().uploads,
             render::stats().dropped);
-        ramsyscall_printf("C64 WORST frame %u: emu %u us, total %u us; %u of %u frames over 16.65 ms\n", s_maxFrame,
-                          s_maxEmu * 6356 / 100, maxUs, s_over, s_frames);
+        ramsyscall_printf("C64 WORST frame %u: emu %u us, total %u us; %u of %u frames over 16.65 ms, %u missed a vsync\n", s_maxFrame,
+                          s_maxEmu * 6356 / 100, maxUs, s_over, s_frames, s_late);
+        s_late = 0;
         ramsyscall_printf("C64 IDLE: %u trials, %u loops, %u resumed, %u cycles\n", c64::idleStats().trials, c64::idleStats().found,
                           c64::idleStats().resumed, c64::idleStats().skipped);
         ramsyscall_printf("C64 SID: %u slices late, %u skipped\n", sid::outStats().starved, sid::outStats().skipped);
