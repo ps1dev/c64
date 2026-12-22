@@ -45,6 +45,7 @@ struct Stats {
     uint32_t compileFailed;
     uint32_t invalidations;
     uint32_t blocksKilled;
+    uint32_t evicted;  // blocks replaced when the arena went round
     uint32_t flushes;
     uint32_t exitsChain;
     uint32_t exitsBudget;

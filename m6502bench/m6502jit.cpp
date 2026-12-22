@@ -32,6 +32,7 @@ SOFTWARE.
 #include <stdint.h>
 
 #include "common/syscalls/syscalls.h"
+#include <new>
 
 // The bus is picked at build time: a machine that wraps this file defines
 // M6502JIT_BUS_HEADER and M6502JIT_BUS before including it.
@@ -146,16 +147,17 @@ enum ExitReason : uint32_t {
 constexpr uint32_t c_threshold = 2;
 constexpr int c_maxInsns = 40;
 constexpr uint32_t c_arenaWords = M6502JIT_ARENA_WORDS;
-constexpr uint32_t c_maxBlocks = 4096;
+constexpr uint32_t c_maxBlocks = 3072;
 
 uint32_t s_arena[c_arenaWords] __attribute__((aligned(16)));
 uint32_t s_arenaBase;  // first word after the trampolines
 uint32_t s_arenaUsed;
+uint32_t s_clearTo;  // no translation between s_arenaUsed and here
 void* s_table[65536];
 // Blocks translated for D = 1, in units of four words from the start of the
 // arena. A D = 0 block containing ADC/SBC redirects here on entry when D is set.
 uint16_t s_tableD[65536];
-uint8_t s_hotD[65536];
+uint8_t s_hotD[1024];  // by the low bits, for the few programs that use decimal mode
 // Where each instruction starts in a checked translation, in units of
 // c_checkedUnit words from the start of the arena. A checked translation tests
 // the budget before every instruction instead of once for the block, so it can
@@ -163,7 +165,7 @@ uint8_t s_hotD[65536];
 // run, where a whole block no longer fits, and picks up again in the middle of
 // one.
 uint16_t s_checked[65536];
-constexpr uint32_t c_checkedUnit = c_arenaWords > 2 * 65536 ? 4 : 2;
+constexpr uint32_t c_checkedUnit = (c_arenaWords + 65534) / 65535;
 uint8_t s_codeBits[8192 + 4];
 // Visits before translation. c_noTranslate marks an entry point whose first
 // instruction always needs the interpreter; it is single-stepped instead.
@@ -201,9 +203,10 @@ struct Block {
     uint32_t start, end;  // [start, end) guest bytes covered
     bool dec, checked;
     uint16_t openLo, openHi;  // the pages it stores to without looking, or some around them; none when lo > hi
+    uint16_t at;              // where in the arena, in units of 4 words
 };
 Block s_blocks[c_maxBlocks];
-uint32_t s_numBlocks;
+uint32_t s_firstBlock, s_numBlocks;  // oldest first
 
 typedef void (*EnterFn)(void* code, State* st);
 EnterFn s_enter;
@@ -741,8 +744,8 @@ struct Translator {
     uint8_t* mem;
     Insn ins[c_maxInsns];
     uint8_t liveAfter[c_maxInsns];
-    int32_t suffix[c_maxInsns];  // cycles already taken from the budget for later instructions
-    Stub stubs[c_maxInsns * 4 + 4];
+    static inline int32_t suffix[c_maxInsns];  // cycles already taken from the budget for later instructions
+    static inline Stub stubs[c_maxInsns * 4 + 4];
     int numStubs = 0;
     NzLoc nz = NZ_MAT;
     int cur = 0;
@@ -1819,7 +1822,10 @@ struct Translator {
     }
 };
 
-Translator s_tr;
+// Every word emitted goes through its fields, so all but its two large arrays are
+// in the scratchpad.
+__attribute__((section(".scratchpad"))) alignas(Translator) uint8_t s_trBytes[sizeof(Translator)];
+Translator& s_tr = *reinterpret_cast<Translator*>(s_trBytes);
 
 void setBits(uint32_t start, uint32_t end) {
     for (uint32_t a = start; a < end; a++) s_codeBits[a >> 3] |= (1u << (a & 7)) & ~s_smcHist[a >> 3];
@@ -1832,12 +1838,21 @@ void recomputeStackFlag() {
 }
 
 void flushAll() {
-    for (uint32_t i = 0; i < 65536; i++) s_table[i] = nullptr;
-    for (uint32_t i = 0; i < 65536; i++) s_tableD[i] = 0;
-    for (uint32_t i = 0; i < 65536; i++) s_checked[i] = 0;
+    // Going over the blocks takes a millisecond, over the tables twenty.
+    for (uint32_t i = s_firstBlock; i < s_numBlocks; i++) {
+        const Block& b = s_blocks[i];
+        if (b.checked) {
+            for (uint32_t a = b.start; a < b.end; a++) s_checked[a & 0xffff] = 0;
+        } else if (b.dec) {
+            s_tableD[b.start] = 0;
+        } else {
+            s_table[b.start] = nullptr;
+        }
+    }
     for (uint32_t i = 0; i < sizeof(s_codeBits); i++) s_codeBits[i] = 0;
-    s_numBlocks = 0;
+    s_firstBlock = s_numBlocks = 0;
     s_arenaUsed = s_arenaBase;
+    s_clearTo = c_arenaWords;
     for (auto& p : s_openPages) p = 0;
     s_stats.flushes++;
 }
@@ -1847,8 +1862,8 @@ void killRange(uint32_t lo, uint32_t hi) {
     // Kill every block covering the range, remembering the union of their spans
     // so only those bits are cleared and rebuilt.
     uint32_t klo = 0x10000, khi = 0;
-    uint32_t w = 0;
-    for (uint32_t i = 0; i < s_numBlocks; i++) {
+    uint32_t w = s_firstBlock;
+    for (uint32_t i = s_firstBlock; i < s_numBlocks; i++) {
         Block& b = s_blocks[i];
         if (b.start < hi && b.end > lo) {
             if (b.checked) {
@@ -1859,7 +1874,7 @@ void killRange(uint32_t lo, uint32_t hi) {
                 s_table[b.start] = nullptr;
             }
             s_hot[b.start] = 0;
-            s_hotD[b.start] = 0;
+            s_hotD[b.start & 1023] = 0;
             s_stats.blocksKilled++;
             if (b.start < klo) klo = b.start;
             if (b.end > khi) khi = b.end;
@@ -1868,9 +1883,22 @@ void killRange(uint32_t lo, uint32_t hi) {
         }
     }
     s_numBlocks = w;
-    if (klo >= khi) return;
+    if (klo >= khi) {
+        // Only what evictOldest() left behind.
+        for (uint32_t a = lo; a < hi;) {
+            if ((a & 7) == 0 && hi - a >= 8) {
+                s_codeBits[a >> 3] = 0;
+                a += 8;
+            } else {
+                s_codeBits[a >> 3] &= ~(1u << (a & 7));
+                a++;
+            }
+        }
+        if (lo < 0x200) recomputeStackFlag();
+        return;
+    }
     for (uint32_t a = klo; a < khi; a++) s_codeBits[a >> 3] &= ~(1u << (a & 7));
-    for (uint32_t i = 0; i < s_numBlocks; i++) {
+    for (uint32_t i = s_firstBlock; i < s_numBlocks; i++) {
         const Block& b = s_blocks[i];
         if (b.start < khi && b.end > klo) {
             setBits(b.start > klo ? b.start : klo, b.end < khi ? b.end : khi);
@@ -1881,11 +1909,11 @@ void killRange(uint32_t lo, uint32_t hi) {
 
 // Kill every block that stores to pages lo to hi without looking.
 void killOpen(uint32_t lo, uint32_t hi) {
-    for (uint32_t i = 0; i < s_numBlocks;) {
+    for (uint32_t i = s_firstBlock; i < s_numBlocks;) {
         const Block& b = s_blocks[i];
         if (b.openLo <= hi && b.openHi >= lo) {
             killRange(b.start, b.start + 1);
-            i = 0;
+            i = s_firstBlock;
         } else {
             i++;
         }
@@ -1900,8 +1928,59 @@ void invalidate(uint32_t ea) {
         hi = 0x200;
     }
     s_stats.invalidations++;
-    s_smcHist[ea >> 3] |= 1u << (ea & 7);
+    const uint32_t killed = s_stats.blocksKilled;
     killRange(lo, hi);
+    if (s_stats.blocksKilled != killed) s_smcHist[ea >> 3] |= 1u << (ea & 7);
+}
+
+// Drops the oldest translation. The map of what is code keeps its bytes, until a
+// write to one of them finds nothing there: sorting out who else has them would
+// take longer than all the rest.
+void evictOldest() {
+    const Block& b = s_blocks[s_firstBlock++];
+    const uint32_t from = b.at * 4;
+    uint32_t to = c_arenaWords;
+    if (s_firstBlock < s_numBlocks && s_blocks[s_firstBlock].at > b.at) to = s_blocks[s_firstBlock].at * 4;
+    if (b.checked) {
+        for (uint32_t a = b.start; a < b.end; a++) {
+            const uint32_t at = s_checked[a] * c_checkedUnit;
+            if (at >= from && at < to) s_checked[a] = 0;
+        }
+    } else if (b.dec) {
+        if (s_tableD[b.start] == b.at) s_tableD[b.start] = 0;
+    } else {
+        if (s_table[b.start] == &s_arena[from]) s_table[b.start] = nullptr;
+    }
+    s_stats.evicted++;
+}
+
+// Makes sure of `need` words of arena at s_arenaUsed. The arena is a ring, so new
+// code replaces the oldest a little at a time, and what of that is still in use
+// is translated again when it is wanted, not all in one frame.
+void makeRoom(uint32_t need) {
+    constexpr uint32_t c_step = 2048;
+    if (s_numBlocks == c_maxBlocks) {
+        if (s_firstBlock < 256) {
+            for (uint32_t i = 0; i < 256; i++) evictOldest();
+        }
+        uint32_t w = 0;
+        for (uint32_t i = s_firstBlock; i < s_numBlocks; i++) s_blocks[w++] = s_blocks[i];
+        s_firstBlock = 0;
+        s_numBlocks = w;
+    }
+    if (s_arenaUsed + need > c_arenaWords) {
+        while (s_firstBlock < s_numBlocks && s_blocks[s_firstBlock].at * 4 >= s_arenaUsed) evictOldest();
+        s_arenaUsed = s_clearTo = s_arenaBase;
+        s_stats.flushes++;
+    }
+    if (s_arenaUsed + need <= s_clearTo) return;
+    s_clearTo = s_arenaUsed + need + c_step;
+    if (s_clearTo > c_arenaWords) s_clearTo = c_arenaWords;
+    while (s_firstBlock < s_numBlocks) {
+        const uint32_t at = s_blocks[s_firstBlock].at * 4;
+        if (at < s_arenaUsed || at >= s_clearTo) break;
+        evictOldest();
+    }
 }
 
 // Run exactly one instruction in the interpreter.
@@ -1931,6 +2010,22 @@ bool staticSlow(const Insn& in) {
 }
 
 uint32_t s_allowed = ~0u;
+// Interpreting this many cycles loses about as much time as one translation
+// takes, and so earns another one.
+constexpr uint32_t c_earn = 512;
+uint32_t s_earned;
+
+// The start of a translated block with an instruction at pc, or pc itself.
+uint32_t blockAround(const uint8_t* mem, uint32_t pc) {
+    const uint32_t low = pc > c_maxInsns * 2 ? pc - c_maxInsns * 2 : 0;
+    for (uint32_t start = pc; start-- > low;) {
+        if (!s_table[start]) continue;
+        uint32_t a = start;
+        while (a < pc && s_len[mem[a]] && !endsTranslation(mem[a])) a += s_len[mem[a]];
+        if (a == pc) return start;
+    }
+    return pc;
+}
 
 void* compile(State& st, uint32_t start, bool dec, bool checked = false) {
     s_failSlow = false;
@@ -2032,9 +2127,7 @@ void* compile(State& st, uint32_t start, bool dec, bool checked = false) {
 
     // Room: generous worst case per instruction.
     const uint32_t need = (uint32_t)n * 110 + 64;
-    if (s_arenaUsed + need > c_arenaWords || s_numBlocks >= c_maxBlocks) {
-        flushAll();
-    }
+    makeRoom(need);
 
     t.e.code = &s_arena[s_arenaUsed];
     t.e.pos = 0;
@@ -2045,6 +2138,7 @@ void* compile(State& st, uint32_t start, bool dec, bool checked = false) {
     t.openLo = 256;
     t.openHi = 0;
     t.ioChecked = false;
+    t.called = false;
     t.everyEntry = checked;
     t.st = &st;
     t.mem = mem;
@@ -2124,6 +2218,7 @@ void* compile(State& st, uint32_t start, bool dec, bool checked = false) {
     b.end = end;
     b.dec = dec;
     b.checked = checked;
+    b.at = ((uint32_t*)code - s_arena) / 4;
     b.openLo = t.openLo;
     b.openHi = t.openHi;
     setBits(start, end);
@@ -2164,10 +2259,16 @@ void m6502jit::init(State& st) {
         s_mode[d.op] = d.mode;
         s_len[d.op] = modeLen(d.mode);
     }
+    new (s_trBytes) Translator();
     emitTrampolines();
+    for (uint32_t i = 0; i < 65536; i++) {
+        s_table[i] = nullptr;
+        s_tableD[i] = s_checked[i] = 0;
+    }
+    s_firstBlock = s_numBlocks = 0;
     flushAll();
     s_stats = {};
-    for (uint32_t i = 0; i < 65536; i++) s_hot[i] = s_hotD[i] = 0;
+    for (uint32_t i = 0; i < 65536; i++) s_hot[i] = s_hotD[i & 1023] = 0;
     for (uint32_t i = 0; i < 8192; i++) s_smcHist[i] = 0;
     st.codeBits = s_codeBits;
     st.table = s_table;
@@ -2178,11 +2279,18 @@ const m6502jit::Stats& m6502jit::stats() { return s_stats; }
 
 void m6502jit::invalidateRange(uint32_t lo, uint32_t hi) {
     s_stats.rangeFlushes++;
-    killRange(lo, hi);
-    for (uint32_t a = lo; a < hi; a++) s_hot[a] = s_hotD[a] = 0;
+    if (lo == 0 && hi == 0x10000) {
+        flushAll();
+    } else {
+        killRange(lo, hi);
+    }
+    for (uint32_t a = lo; a < hi; a++) s_hot[a] = s_hotD[a & 1023] = 0;
 }
 
-void m6502jit::allowTranslations(uint32_t blocks) { s_allowed = blocks; }
+void m6502jit::allowTranslations(uint32_t blocks) {
+    s_allowed = blocks;
+    s_earned = 0;
+}
 
 m6502::Stop m6502jit::run(State& st, uint32_t budget) {
     const uint32_t limit = st.cycles + budget;
@@ -2199,7 +2307,11 @@ m6502::Stop m6502jit::run(State& st, uint32_t budget) {
             if (noFit || (resumed && covered)) {
                 if (!st.d) {
                     if (!s_checked[pc]) {
-                        compile(st, pc, false, true);
+                        // All of the block it is in the middle of, so that the next
+                        // place to stop in it needs nothing new.
+                        const uint32_t from = blockAround(st.mem, pc);
+                        if (from != pc) compile(st, from, false, true);
+                        if (!s_checked[pc]) compile(st, pc, false, true);
                         if (s_failSlow) s_hot[pc] = c_noTranslate;
                     }
                     if (s_checked[pc]) b = &s_arena[s_checked[pc] * c_checkedUnit];
@@ -2229,8 +2341,8 @@ m6502::Stop m6502jit::run(State& st, uint32_t budget) {
                     break;
                 case EXIT_DECIMAL:
                     s_stats.exitsDecimal++;
-                    if (++s_hotD[st.pc] >= c_threshold) {
-                        s_hotD[st.pc] = 0;
+                    if (++s_hotD[st.pc & 1023] >= c_threshold) {
+                        s_hotD[st.pc & 1023] = 0;
                         if (compile(st, st.pc, true)) break;
                     }
                     noFit = true;
@@ -2282,6 +2394,11 @@ m6502::Stop m6502jit::run(State& st, uint32_t budget) {
         s_stopReq = false;
         Stop w = m6502::run<true, true, SBus>(st, limit - st.cycles);
         s_stats.interpCycles += st.cycles - c0;
+        s_earned += st.cycles - c0;
+        if (s_allowed == 0 && s_earned >= c_earn) {
+            s_allowed = 1;
+            s_earned = 0;
+        }
         resumed = false;
         if (w == Stop::Smc) {
             invalidate(st.dirty - 1);
