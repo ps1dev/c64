@@ -135,9 +135,16 @@ struct IdleStats {
 };
 const IdleStats& idleStats();
 
-// Puts a .prg (two-byte load address first) in RAM and, for a BASIC program at
-// $0801, points the BASIC end-of-program pointers past it.
-void loadPrg(const uint8_t* prg, uint32_t len);
+// Puts a piece of a .prg (two-byte load address first) in RAM, at being its place
+// in the file. The first piece has to come first.
+void loadPart(const uint8_t* data, uint32_t at, uint32_t size);
+// To be called when all of it is there. Where to start the program: the address
+// its BASIC line has after SYS, or for one that does not load where BASIC
+// programs do, where it begins. 0 when neither is known. For a BASIC program
+// this also points the BASIC end-of-program pointers past it.
+uint32_t loaded(uint32_t size);
+// Both, for a program in one piece.
+uint32_t loadPrg(const uint8_t* prg, uint32_t len);
 // Queues up to 10 PETSCII characters in the KERNAL keyboard buffer.
 void typeKeys(const char* s);
 

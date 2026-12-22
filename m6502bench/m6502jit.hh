@@ -63,6 +63,10 @@ struct Stats {
 void init(m6502::State& st);
 m6502::Stop run(m6502::State& st, uint32_t budget);
 const Stats& stats();
+// How many blocks may be translated until this is called again. Past that, new
+// code is interpreted: a program that starts something new then loses a little
+// speed for a few frames instead of all of it for one.
+void allowTranslations(uint32_t blocks);
 // Drop translations of [lo, hi), for a machine whose memory map just changed.
 void invalidateRange(uint32_t lo, uint32_t hi);
 

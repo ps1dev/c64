@@ -38,6 +38,7 @@ SOFTWARE.
 
 #include "c64.hh"
 #include "palette.hh"
+#include "disc.hh"
 #include "render.hh"
 #include "sid.hh"
 #include "../m6502bench/m6502jit.hh"
@@ -63,6 +64,9 @@ class C64Scene final : public psyqo::Scene {
     void start(StartReason) override;
     void frame() override;
     void readPad();
+    void startProgram(uint32_t entry, uint32_t size);
+    psyqo::Coroutine<> loadFromDisc();
+    psyqo::Coroutine<> m_loading;
 #ifdef C64_CHECK
     void check();
 #endif
@@ -138,6 +142,7 @@ void C64App::prepare() {
         .set(psyqo::GPU::ColorMode::C15BITS)
         .set(psyqo::GPU::Interlace::PROGRESSIVE);
     gpu().initialize(config);
+    disc::prepare();
 }
 
 void C64App::createScene() { pushScene(&g_scene); }
@@ -208,6 +213,26 @@ void C64Scene::check() {
 }
 #endif
 
+void C64Scene::startProgram(uint32_t entry, uint32_t size) {
+    if (!entry) {
+        ramsyscall_printf("C64: %u bytes loaded, but nothing says where they start\n", size);
+        return;
+    }
+    if (s_jit) m6502jit::invalidateRange(0, 0x10000);
+    c64::g_cpu.pc = entry;
+    s_startFrame = c64::g_frame;
+    ramsyscall_printf("C64: started prg (%u bytes) at %04x, guest frame %u\n", size, entry, c64::g_frame);
+}
+
+psyqo::Coroutine<> C64Scene::loadFromDisc() {
+    const uint32_t size = co_await disc::load(gpu());
+    if (!size) {
+        ramsyscall_printf("C64: no GAME.PRG\n");
+        co_return;
+    }
+    startProgram(c64::loaded(size), size);
+}
+
 void C64Scene::frame() {
     psyqo::GPU& g = gpu();
 #ifdef C64_CHECK
@@ -215,6 +240,10 @@ void C64Scene::frame() {
 #endif
     readPad();
     const uint32_t h0 = hblanks();
+#ifndef C64_TRANSLATIONS
+#define C64_TRANSLATIONS 12
+#endif
+    m6502jit::allowTranslations(C64_TRANSLATIONS);
     c64::runFrame();
 #ifdef C64_STATE
     // The machine after every frame, for host/state to print the same of.
@@ -230,6 +259,18 @@ void C64Scene::frame() {
         add(c64::g_color, 1024);
         add(&c64::g_cpu.cycles, 4);
         ramsyscall_printf("S %u %08x\n", c64::g_frame - s_startFrame, h);
+#if C64_STATE > 1
+        // All of it, for the frame asked for.
+        if (c64::g_frame - s_startFrame == C64_STATE) {
+            const auto& c = c64::g_cpu;
+            ramsyscall_printf("D cpu %u %04x %02x %02x %02x %02x\n", c.cycles, c.pc, c.a, c.x, c.y, c.s);
+            for (uint32_t i = 0; i < 65536; i += 32) {
+                ramsyscall_printf("D %04x", i);
+                for (uint32_t k = 0; k < 8; k++) ramsyscall_printf(" %08x", reinterpret_cast<uint32_t*>(c64::g_view + i)[k]);
+                ramsyscall_printf("\n");
+            }
+        }
+#endif
     }
 #endif
     sid::play();
@@ -277,10 +318,10 @@ void C64Scene::frame() {
         ramsyscall_printf("C64: READY. on screen at guest frame %u\n", c64::g_frame);
         dumpScreen();
 #ifdef C64_PRG
-        c64::loadPrg(c_prg, c_prg_len);
-        c64::g_cpu.pc = C64_PRG;
-        s_startFrame = c64::g_frame;
-        ramsyscall_printf("C64: started prg (%u bytes) at %04x, guest frame %u\n", c_prg_len, C64_PRG, c64::g_frame);
+        startProgram(c64::loadPrg(c_prg, c_prg_len), c_prg_len);
+#else
+        m_loading = loadFromDisc();
+        m_loading.resume();
 #endif
     }
 #if defined(C64_PRG) && !defined(C64_GAME)

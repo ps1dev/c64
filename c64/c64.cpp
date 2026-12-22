@@ -76,6 +76,7 @@ Cia s_cia1, s_cia2;
 uint32_t s_segCyc, s_segT, s_avail;
 uint8_t s_dmaMask;     // sprites whose DMA is on
 uint32_t s_badLine;    // the last bad line
+uint32_t s_plannedLine;  // the line of the event the CPU runs up to
 uint32_t s_stealLeft;  // of the sprite DMA cycles, those at the start of a line
 
 inline uint32_t now(uint32_t cyc) {
@@ -564,7 +565,17 @@ uint8_t vicRegRead(uint32_t r, uint32_t cyc) {
     }
 }
 
-// Returns whether the write can move the next event.
+inline bool irqLine() { return (s_vicIrq & g_vic[0x1a]) || (s_cia1.icr & s_cia1.mask); }
+
+// The lines up to the one the CPU is on have started with the registers as they
+// were. None of them is an event, or the CPU would have stopped there.
+void passLines(uint32_t cyc) {
+    const uint32_t next = lineAt(cyc) + 1;
+    if (next > s_nextLine && next <= s_plannedLine) s_nextLine = next;
+}
+
+// Returns whether the CPU has to stop for the write: an event may now come
+// before the one it is running up to, or an interrupt is waiting.
 bool vicRegWrite(uint32_t r, uint8_t v, uint32_t cyc) {
 #ifdef C64_REF
     refWrite(lineAt(cyc), rasterCycle(cyc), r, v);
@@ -573,10 +584,14 @@ bool vicRegWrite(uint32_t r, uint8_t v, uint32_t cyc) {
     switch (r) {
         case 0x11:
         case 0x12:
+            passLines(cyc);
             g_vic[r] = v;
             if (rasterCompare() == lineAt(cyc)) s_vicIrq |= 1;
-            if (r == 0x11 && changed) markSpan(shownFrom(cyc));
-            return true;
+            if (r == 0x11) {
+                if (changed) markSpan(shownFrom(cyc));
+                return true;
+            }
+            return irqLine() || rasterCompare() < s_plannedLine;
         case 0x16:
         case 0x18:
         case 0x20:
@@ -588,10 +603,10 @@ bool vicRegWrite(uint32_t r, uint8_t v, uint32_t cyc) {
             break;
         case 0x19:
             s_vicIrq &= ~v & 0x0f;
-            return true;
+            return false;
         case 0x1a:
             g_vic[0x1a] = v & 0x0f;
-            return true;
+            return irqLine();
         case 0x1e:
         case 0x1f:
             return false;
@@ -612,15 +627,14 @@ bool vicRegWrite(uint32_t r, uint8_t v, uint32_t cyc) {
             if (mask & s_dmaMask) spritesTo(mask, line);
             g_vic[r] = v;
             if (r != 0x15 && r != 0x17 && (r >= 0x10 || !(r & 1))) return false;
+            passLines(cyc);
             findSpriteEvent(s_nextLine);
-            return true;
+            return s_spriteEvent < s_plannedLine;
         }
     }
     if (changed) markSpan(shownFrom(cyc));
     return false;
 }
-
-inline bool irqLine() { return (s_vicIrq & g_vic[0x1a]) || (s_cia1.icr & s_cia1.mask); }
 
 }  // namespace
 
@@ -881,8 +895,9 @@ void runFrame() {
             t = now(g_cpu.cycles);
         }
         if ((int32_t)(t - frameEnd) >= 0) break;
-        ciaUpdate(s_cia1, t);
-        ciaUpdate(s_cia2, t);
+        // A timer that cannot interrupt is brought up to date when it is read.
+        if (s_cia1.mask) ciaUpdate(s_cia1, t);
+        if (s_cia2.mask) ciaUpdate(s_cia2, t);
         const bool nmi = (s_cia2.icr & s_cia2.mask) != 0;
         if (nmi && !s_nmiLine) {
             s_nmiLine = true;
@@ -899,12 +914,13 @@ void runFrame() {
             s_stats.irqs++;
             continue;
         }
-        uint32_t e = s_frameT0 + nextEventLine(s_nextLine) * c_cyclesPerLine;
+        s_plannedLine = nextEventLine(s_nextLine);
+        uint32_t e = s_frameT0 + s_plannedLine * c_cyclesPerLine;
         e = ciaNextIrq(s_cia1, e);
         e = ciaNextIrq(s_cia2, e);
         int32_t budget = (int32_t)(cycleFor(e) - g_cpu.cycles);
         if (budget <= 0) budget = 1;
-        if (!g_cpu.i && idle::run(g_cpu, budget)) continue;
+        if (!g_cpu.i && idle::run(g_cpu, budget, frameEnd - t)) continue;
 #ifdef C64_PROF
         const uint16_t p0 = profTick();
 #endif
@@ -942,21 +958,43 @@ void enableIdleSkip(bool on) {
 
 const IdleStats& idleStats() { return idle::s_counts; }
 
-void loadPrg(const uint8_t* prg, uint32_t len) {
+// Where the program being loaded goes.
+static uint32_t s_loadAt;
+
+void loadPart(const uint8_t* data, uint32_t at, uint32_t size) {
     settle();
-    const uint32_t at = prg[0] | (prg[1] << 8);
-    for (uint32_t i = 2; i < len; i++) {
-        const uint32_t a = (at + i - 2) & 0xffff;
-        *ramAt(a) = prg[i];
-    }
-    if (at == 0x0801) {
-        const uint32_t end = (at + len - 2) & 0xffff;
-        // VARTAB, ARYTAB, STREND
-        for (uint32_t z = 0x2d; z <= 0x31; z += 2) {
-            g_view[z] = end & 0xff;
-            g_view[z + 1] = end >> 8;
+    for (uint32_t i = 0; i < size; i++, at++) {
+        if (at == 0) {
+            s_loadAt = data[i];
+        } else if (at == 1) {
+            s_loadAt |= data[i] << 8;
+        } else {
+            *ramAt((s_loadAt + at - 2) & 0xffff) = data[i];
         }
     }
+}
+
+uint32_t loaded(uint32_t size) {
+    if (s_loadAt != 0x0801) return s_loadAt;
+    const uint32_t end = (s_loadAt + size - 2) & 0xffff;
+    // VARTAB, ARYTAB, STREND
+    for (uint32_t z = 0x2d; z <= 0x31; z += 2) {
+        g_view[z] = end & 0xff;
+        g_view[z + 1] = end >> 8;
+    }
+    // The first line: a link, a line number, then SYS as one byte and the
+    // address in digits, with or without a space or a parenthesis before it.
+    uint32_t p = 0x0805;
+    if (g_view[p++] != 0x9e) return 0;
+    while (g_view[p] == ' ' || g_view[p] == '(') p++;
+    uint32_t entry = 0;
+    while (g_view[p] >= '0' && g_view[p] <= '9') entry = entry * 10 + g_view[p++] - '0';
+    return entry & 0xffff;
+}
+
+uint32_t loadPrg(const uint8_t* prg, uint32_t len) {
+    loadPart(prg, 0, len);
+    return loaded(len);
 }
 
 void typeKeys(const char* s) {

@@ -44,6 +44,7 @@ SOFTWARE.
 
 namespace idle {
 
+static constexpr uint32_t c_worthwhile = 6000;
 static constexpr uint32_t c_maxSteps = 512, c_maxBytes = 96, c_maxWords = 192, c_maxTrip = 1200;
 
 enum Phase : uint8_t {
@@ -67,6 +68,8 @@ static uint16_t s_byte[c_maxBytes], s_word[c_maxWords];
 static uint8_t s_byteValue[c_maxBytes];
 static uint32_t s_wordValue[c_maxWords];
 static uint32_t s_seenByte[2048], s_seenWord[512];
+
+static uint32_t s_trialFrame, s_trialCount;  // the frame of the last trial, and how many it has had
 
 static c64::IdleStats s_counts;
 
@@ -525,14 +528,19 @@ static bool resume(const m6502::State& st) {
 }
 
 // Called instead of the core when interrupts are on. False when the core has to
-// run after all.
-static bool run(m6502::State& st, uint32_t budget) {
+// run after all. left is how much of the frame there is still to go.
+static bool run(m6502::State& st, uint32_t budget, uint32_t left) {
     if (s_phase == Away) {
         if (!resume(st)) forget();
     }
     if (s_phase == None) {
         if (!s_enabled) return false;
         if (s_wait) return false;
+        // Watching a trip costs about what running this many cycles does.
+        if (left < c_worthwhile || (s_trialFrame == c64::g_frame && s_trialCount >= 2)) return false;
+        if (s_trialFrame != c64::g_frame) s_trialCount = 0;
+        s_trialFrame = c64::g_frame;
+        s_trialCount++;
     }
     if (s_phase == Known) {
         skip(st, budget);

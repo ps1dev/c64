@@ -216,20 +216,12 @@ void sid::play() {
             if (s_samples[i] > 60) ramsyscall_printf("P %08x %u\n", 0x80010000 + i * 32, s_samples[i]);
             s_samples[i] = 0;
         }
-        // Which translated block each of those is in, by guest address.
+        // Those, and where each translated block is.
         void* const* table = c64::g_cpu.table;
-        for (uint32_t i = 0; i < s_codes; i++) {
-            uint32_t best = 0, at = 0;
-            for (uint32_t p = 0; p < 65536; p++) {
-                const uint32_t c = reinterpret_cast<uint32_t>(table[p]) & 0x1fffff;
-                if (c <= s_code[i] && c > best) {
-                    best = c;
-                    at = p;
-                }
-            }
-            s_code[i] = at << 16 | ((s_code[i] - best) >> 2 & 0xffff);
+        for (uint32_t p = 0; p < 65536; p++) {
+            if (table[p]) ramsyscall_printf("T%04x%06x\n", p, reinterpret_cast<uint32_t>(table[p]) & 0x1fffff);
         }
-        for (uint32_t i = 0; i < s_codes; i++) ramsyscall_printf("B%08x%c", s_code[i], (i & 7) == 7 ? '\n' : ' ');
+        for (uint32_t i = 0; i < s_codes; i++) ramsyscall_printf("B%06x%c", s_code[i], (i & 7) == 7 ? '\n' : ' ');
         ramsyscall_printf("\nC64 SAMPLES end, %u of them\n", s_codes);
         s_codes = 0;
         s_sampled = s_elsewhere = 0;

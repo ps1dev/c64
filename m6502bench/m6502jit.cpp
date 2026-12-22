@@ -177,8 +177,8 @@ uint8_t s_smcHist[8192];
 
 // Pages that have ever held translated code, and pages that translated code
 // stores to without looking whether there is any. The second kind is only made
-// of pages that are not of the first, and when code turns up on one of them,
-// everything is translated again.
+// of pages that are not of the first, and when code turns up on one of them, the
+// blocks that store there go.
 uint32_t s_codePages[8], s_openPages[8];
 bool testPages(const uint32_t* set, uint32_t lo, uint32_t hi) {
     for (uint32_t p = lo >> 8; p <= hi >> 8; p++) {
@@ -200,6 +200,7 @@ bool smcTouched(uint32_t pc, uint32_t len) {
 struct Block {
     uint32_t start, end;  // [start, end) guest bytes covered
     bool dec, checked;
+    uint16_t openLo, openHi;  // the pages it stores to without looking, or some around them; none when lo > hi
 };
 Block s_blocks[c_maxBlocks];
 uint32_t s_numBlocks;
@@ -846,6 +847,7 @@ struct Translator {
 
     // The index register that rIDX or rCOL currently includes, or ZERO.
     int idxOf = ZERO, colOf = ZERO;
+    uint32_t openLo, openHi;  // as in Block
     bool ioChecked = false;  // this block has made sure that I/O is mapped
     void forgetIndex() { idxOf = colOf = ZERO; }
     int memIndex(int r) {
@@ -1156,6 +1158,8 @@ struct Translator {
     bool open(uint32_t lo, uint32_t hi) {
         if (testPages(s_codePages, lo, hi)) return false;
         addPages(s_openPages, lo, hi);
+        if ((lo >> 8) < openLo) openLo = lo >> 8;
+        if ((hi >> 8) > openHi) openHi = hi >> 8;
         return true;
     }
 
@@ -1872,6 +1876,20 @@ void killRange(uint32_t lo, uint32_t hi) {
     recomputeStackFlag();
 }
 
+// Kill every block that stores to pages lo to hi without looking.
+void killOpen(uint32_t lo, uint32_t hi) {
+    for (uint32_t i = 0; i < s_numBlocks;) {
+        const Block& b = s_blocks[i];
+        if (b.openLo <= hi && b.openHi >= lo) {
+            killRange(b.start, b.start + 1);
+            i = 0;
+        } else {
+            i++;
+        }
+    }
+    for (uint32_t p = lo; p <= hi; p++) s_openPages[p >> 5] &= ~(1u << (p & 31));
+}
+
 void invalidate(uint32_t ea) {
     uint32_t lo = ea, hi = ea + 1;
     if (ea >= 0x100 && ea < 0x200) {
@@ -1909,7 +1927,12 @@ bool staticSlow(const Insn& in) {
     return false;
 }
 
+uint32_t s_allowed = ~0u;
+
 void* compile(State& st, uint32_t start, bool dec, bool checked = false) {
+    s_failSlow = false;
+    if (s_allowed == 0) return nullptr;
+    s_allowed--;
     Translator& t = s_tr;
     uint8_t* mem = st.mem;
 
@@ -1963,7 +1986,7 @@ void* compile(State& st, uint32_t start, bool dec, bool checked = false) {
         return nullptr;
     }
     const uint32_t end = pc;
-    if (testPages(s_openPages, start, end - 1)) flushAll();
+    if (testPages(s_openPages, start, end - 1)) killOpen(start >> 8, (end - 1) >> 8);
     addPages(s_codePages, start, end - 1);
     t.n = n;
     t.dec = dec;
@@ -2016,6 +2039,8 @@ void* compile(State& st, uint32_t start, bool dec, bool checked = false) {
     t.numStubs = 0;
     t.nz = NZ_MAT;
     t.forgetIndex();
+    t.openLo = 256;
+    t.openHi = 0;
     t.ioChecked = false;
     t.everyEntry = checked;
     t.st = &st;
@@ -2096,6 +2121,8 @@ void* compile(State& st, uint32_t start, bool dec, bool checked = false) {
     b.end = end;
     b.dec = dec;
     b.checked = checked;
+    b.openLo = t.openLo;
+    b.openHi = t.openHi;
     setBits(start, end);
     recomputeStackFlag();
     if (dec) {
@@ -2152,6 +2179,8 @@ void m6502jit::invalidateRange(uint32_t lo, uint32_t hi) {
     for (uint32_t a = lo; a < hi; a++) s_hot[a] = s_hotD[a] = 0;
 }
 
+void m6502jit::allowTranslations(uint32_t blocks) { s_allowed = blocks; }
+
 m6502::Stop m6502jit::run(State& st, uint32_t budget) {
     const uint32_t limit = st.cycles + budget;
     s_limit = limit;
@@ -2175,7 +2204,7 @@ m6502::Stop m6502jit::run(State& st, uint32_t budget) {
             } else if (++s_hot[pc] >= c_threshold) {
                 s_hot[pc] = 0;
                 b = compile(st, pc, false);
-                if (!b && s_failSlow) s_hot[pc] = c_noTranslate;
+                if (!b) s_hot[pc] = s_failSlow ? c_noTranslate : c_threshold - 1;
             }
         }
         resumed = true;
