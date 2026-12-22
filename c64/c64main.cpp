@@ -39,6 +39,7 @@ SOFTWARE.
 #include "c64.hh"
 #include "palette.hh"
 #include "render.hh"
+#include "sid.hh"
 #include "../m6502bench/m6502jit.hh"
 #include "common/hardware/counters.h"
 #include "common/syscalls/syscalls.h"
@@ -137,7 +138,6 @@ void C64Scene::start(StartReason) {
     psyqo::GPU& g = gpu();
     render::init(g, c_chargen);
     m_pad.initialize();
-    COUNTERS[2].mode = 0;  // system clock, free running
     c64::reset({c_basic, c_kernal, c_chargen});
     m6502jit::init(c64::g_cpu);
 #ifdef C64_INTERP
@@ -145,6 +145,7 @@ void C64Scene::start(StartReason) {
 #else
     setCore(true);
 #endif
+    sid::start();
     ramsyscall_printf("C64: reset, pc=%04x\n", c64::g_cpu.pc);
     s_lastVsync = g.getFrameCount();
 }
@@ -207,6 +208,7 @@ void C64Scene::frame() {
     readPad();
     const uint32_t h0 = hblanks();
     c64::runFrame();
+    sid::play();
     const uint32_t h1 = hblanks();
 #ifndef NODRAW
     render::frame(g);
@@ -263,6 +265,7 @@ void C64Scene::frame() {
             render::stats().dropped);
         ramsyscall_printf("C64 WORST frame %u: emu %u us, total %u us; %u of %u frames over 16.65 ms\n", s_maxFrame,
                           s_maxEmu * 6356 / 100, maxUs, s_over, s_frames);
+        ramsyscall_printf("C64 SID: %u slices late, %u skipped\n", sid::outStats().starved, sid::outStats().skipped);
         s_over = 0;
         if (s_jit) {
             const auto& js = m6502jit::stats();

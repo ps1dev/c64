@@ -6,6 +6,8 @@ c64.cpp \
 c64jit.cpp \
 c64main.cpp \
 render.cpp \
+sid.cpp \
+sidout.cpp \
 
 CPPFLAGS += -I../nugget
 CXXFLAGS = -std=c++20
