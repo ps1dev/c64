@@ -27,6 +27,7 @@ SOFTWARE.
 // Draws a recorded VIC-II frame with the PlayStation's GPU.
 
 #include "common/hardware/counters.h"
+#include "common/hardware/dma.h"
 #include "common/hardware/spu.h"
 #include "common/kernel/events.h"
 #include "common/syscalls/syscalls.h"
@@ -79,13 +80,75 @@ void tick() {
     s_tail = tail + 1;
 }
 
+#ifdef C64_SOUNDCHECK
+// Reads sound RAM back and says what is not what was put there, then plays the
+// pulses on voice 1 and shows what the SPU captured of them.
+void readBack(uint32_t address, void* to, uint32_t size) {
+    SPU_CTRL &= ~0x30;
+    while (SPU_STATUS & 0x30);
+    SPU_RAM_DTA = address / 8;
+    SPU_CTRL |= 0x30;
+    while ((SPU_STATUS & 0x30) != 0x30);
+    SBUS_DEV4_CTRL = (SBUS_DEV4_CTRL & ~0x0f000000) | 0x02000000;
+    DMA_CTRL[DMA_SPU].MADR = reinterpret_cast<uint32_t>(to);
+    DMA_CTRL[DMA_SPU].BCR = (size / 16 << 16) | 4;
+    DMA_CTRL[DMA_SPU].CHCR = 0x01000200;
+    while (DMA_CTRL[DMA_SPU].CHCR & 0x01000000) __asm__ volatile("");
+    SPU_CTRL &= ~0x30;
+}
+
+uint32_t s_pieces, s_bad;
+void soundCheck() {
+    sid::makeSamples([](uint32_t address, const uint8_t* data, uint32_t size) {
+        alignas(4) static uint8_t s_got[512];
+        readBack(address, s_got, size);
+        s_pieces++;
+        if (__builtin_memcmp(s_got, data, size) == 0) return;
+        if (s_bad++ < 6) {
+            ramsyscall_printf("C64 sound RAM %05x+%u: %08x %08x, expected %08x %08x\n", address, size, *(uint32_t*)s_got,
+                              *(uint32_t*)(s_got + 4), *(const uint32_t*)data, *(const uint32_t*)(data + 4));
+        }
+    });
+    ramsyscall_printf("C64 sound RAM: %u pieces, %u bad\n", s_pieces, s_bad);
+    alignas(4) static int16_t s_wave[512];
+    for (uint32_t k = 0; k < 6; k++) {
+        const uint32_t at = 0x1010 + (((1 << k) - 1) * 131 + (66 << k)) * 16;
+        volatile SPUVoice& v = SPU_VOICES[1];
+        v.volumeLeft = v.volumeRight = 0x1000;
+        v.sampleRate = 0x1000;
+        for (uint32_t pass = 0; pass < 2; pass++) {
+            if (pass) {
+                v.sampleStartAddr = at >> 3;
+                SPU_KEY_ON_LOW = 2;
+            }
+            v.sampleRepeatAddr = at >> 3;
+            for (uint32_t w = 0; w < 400000; w++) {
+                __asm__ volatile("");
+                if (pass && !(w & 1023)) v.sampleRepeatAddr = at >> 3;
+            }
+            readBack(0x800, s_wave, 1024);
+            int32_t lo = 0, hi = 0, edges = 0;
+            for (uint32_t i = 0; i < 512; i++) {
+                if (s_wave[i] < lo) lo = s_wave[i];
+                if (s_wave[i] > hi) hi = s_wave[i];
+                if (i && (s_wave[i] < 0) != (s_wave[i - 1] < 0)) edges++;
+            }
+            ramsyscall_printf("C64 pulse octave %u%s: %d to %d, %u edges, volume %04x repeat %04x\n", k,
+                              pass ? " keyed" : "", lo, hi, edges, v.currentVolume, v.sampleRepeatAddr);
+        }
+    }
+}
+#endif
+
 }  // namespace
 
 const sid::OutStats& sid::outStats() { return s_stats; }
 
 void sid::start() {
     makeSamples([](uint32_t address, const uint8_t* data, uint32_t size) { psyqo::SPU::dmaWrite(address, data, size); });
-    // Silent voices, going round the samples they were given.
+    // Silent voices, standing still until the first slice. The end of a sample
+    // goes to the repeat address, and a voice that finds no loop there turns
+    // itself off for good, so it has to be set before anything moves.
     static Slice s_first[c_slices];
     update(s_first);
     for (uint32_t i = 0; i < 6; i++) {
@@ -93,13 +156,18 @@ void sid::start() {
         const auto& f = s_first[0].voice[i % 3];
         v.volumeLeft = 0;
         v.volumeRight = 0;
-        v.sampleRate = 0x1000;
+        v.sampleRate = 0;
         v.sampleStartAddr = i < 3 ? f.toneRepeat : f.noiseRepeat;
         v.adsrLo = 0x000f;  // straight to full level, and stay there
         v.adsrHi = 0x0000;
+        v.sampleRepeatAddr = v.sampleStartAddr;
     }
     SPU_KEY_ON_LOW = 0x3f;
     SPU_KEY_ON_HIGH = 0;
+
+#ifdef C64_SOUNDCHECK
+    soundCheck();
+#endif
 
     const uint32_t event = psyqo::Kernel::openEvent(0xf2000002, 2, EVENT_MODE_CALLBACK, []() { tick(); });
     syscall_enableEvent(event);

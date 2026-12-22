@@ -26,6 +26,7 @@ SOFTWARE.
 
 #include "c64.hh"
 
+#include "idle.hh"
 #include "sid.hh"
 
 namespace c64 {
@@ -661,7 +662,8 @@ uint32_t ioRead(uint32_t a, uint32_t cyc) {
     }
 }
 
-bool irqPending() { return irqLine(); }
+// Also stops the core when an interrupt returns to a loop that idle.hh knows.
+bool irqPending() { return irqLine() || idle::s_phase == idle::Away; }
 
 bool slowWrite(uint32_t a, uint8_t v, uint32_t cyc) {
     if (a < 2) {
@@ -756,6 +758,7 @@ void reset(const Roms& roms) {
     __builtin_memset(g_joy, 0, sizeof(g_joy));
     s_nmiLine = false;
     __builtin_memset(&s_stats, 0, sizeof(s_stats));
+    idle::forget();
 }
 
 Span g_spans[c_maxSpans];
@@ -883,12 +886,15 @@ void runFrame() {
         const bool nmi = (s_cia2.icr & s_cia2.mask) != 0;
         if (nmi && !s_nmiLine) {
             s_nmiLine = true;
+            idle::leave(g_cpu);
             m6502::interrupt(g_cpu, 0xfffa);
             s_stats.nmis++;
             continue;
         }
         s_nmiLine = nmi;
         if (!g_cpu.i && irqLine()) {
+            idle::leave(g_cpu);
+            if (idle::s_wait) idle::s_wait--;
             m6502::interrupt(g_cpu, 0xfffe);
             s_stats.irqs++;
             continue;
@@ -898,6 +904,7 @@ void runFrame() {
         e = ciaNextIrq(s_cia2, e);
         int32_t budget = (int32_t)(cycleFor(e) - g_cpu.cycles);
         if (budget <= 0) budget = 1;
+        if (!g_cpu.i && idle::run(g_cpu, budget)) continue;
 #ifdef C64_PROF
         const uint16_t p0 = profTick();
 #endif
@@ -923,7 +930,20 @@ void runFrame() {
     g_frame++;
 }
 
+void settle() {
+    idle::settle(g_cpu);
+    idle::forget();
+}
+
+void enableIdleSkip(bool on) {
+    settle();
+    idle::s_enabled = on;
+}
+
+const IdleStats& idleStats() { return idle::s_counts; }
+
 void loadPrg(const uint8_t* prg, uint32_t len) {
+    settle();
     const uint32_t at = prg[0] | (prg[1] << 8);
     for (uint32_t i = 2; i < len; i++) {
         const uint32_t a = (at + i - 2) & 0xffff;
@@ -940,6 +960,7 @@ void loadPrg(const uint8_t* prg, uint32_t len) {
 }
 
 void typeKeys(const char* s) {
+    settle();
     uint32_t n = 0;
     while (s[n] && n < 10) {
         g_view[0x277 + n] = s[n];

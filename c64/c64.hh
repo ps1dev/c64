@@ -126,6 +126,15 @@ static inline uint32_t shapeRow(const Shape& s, uint32_t row) {
 
 void runFrame();
 
+// While the program waits in a loop its state may be behind the clock (idle.hh).
+// This brings g_cpu and memory up to date, for anyone about to change them.
+void settle();
+void enableIdleSkip(bool on);
+struct IdleStats {
+    uint32_t trials, found, resumed, skipped;
+};
+const IdleStats& idleStats();
+
 // Puts a .prg (two-byte load address first) in RAM and, for a BASIC program at
 // $0801, points the BASIC end-of-program pointers past it.
 void loadPrg(const uint8_t* prg, uint32_t len);
