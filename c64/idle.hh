@@ -44,7 +44,7 @@ SOFTWARE.
 
 namespace idle {
 
-static constexpr uint32_t c_maxSteps = 512, c_maxBytes = 96, c_maxWords = 192, c_maxTrip = 2400;
+static constexpr uint32_t c_maxSteps = 512, c_maxBytes = 96, c_maxWords = 192, c_maxTrip = 1200;
 
 enum Phase : uint8_t {
     None,
@@ -111,76 +111,6 @@ static bool sameBytes() {
     return true;
 }
 
-// Notes what the next instruction touches. False when it is one a waiting loop
-// does not have, or when it goes anywhere but plain memory.
-static bool look(const m6502::State& st) {
-    const uint8_t* mem = c64::g_view;
-    const uint32_t pc = st.pc, op = mem[pc];
-    const uint32_t p1 = mem[(pc + 1) & 0xffff], p2 = mem[(pc + 2) & 0xffff], stack = 0x100;
-    if (!touchCode(pc >> 2) || !touchCode(((pc + 2) & 0xffff) >> 2)) return false;
-    if ((op & 3) == 3) return false;
-    uint32_t ea;
-    switch (op & 0x1f) {
-        case 0x00:
-            if (op == 0x20) return touch(stack + st.s) && touch(stack + ((st.s - 1) & 0xff));
-            if (op == 0x60) return touch(stack + ((st.s + 1) & 0xff)) && touch(stack + ((st.s + 2) & 0xff));
-            return op >= 0xa0;
-        case 0x02:
-            return op == 0xa2;
-        case 0x01:
-        case 0x11: {
-            const uint32_t zp = (op & 0x10) ? p1 : (p1 + st.x) & 0xff, next = (zp + 1) & 0xff;
-            if (!touch(zp) || !touch(next)) return false;
-            ea = mem[zp] | (mem[next] << 8);
-            if (op & 0x10) ea = (ea + st.y) & 0xffff;
-            break;
-        }
-        case 0x04:
-        case 0x05:
-        case 0x06:
-            return touch(p1);
-        case 0x14:
-        case 0x15:
-        case 0x16:
-            return touch((p1 + ((op & 0xdf) == 0x96 ? st.y : st.x)) & 0xff);
-        case 0x08:
-            if (op == 0x48 || op == 0x08) return touch(stack + st.s);
-            if (op == 0x68) return touch(stack + ((st.s + 1) & 0xff));
-            return op != 0x28;
-        case 0x09:
-        case 0x0a:
-        case 0x10:
-        case 0x1a:
-            return true;
-        case 0x18:
-            return op != 0x58 && op != 0x78;
-        case 0x0c:
-        case 0x0d:
-        case 0x0e:
-            if (op == 0x4c) return true;
-            if (op == 0x6c) return false;
-            ea = p1 | (p2 << 8);
-            break;
-        case 0x19:
-        case 0x1c:
-        case 0x1d:
-        case 0x1e:
-            ea = ((p1 | (p2 << 8)) + ((op & 0x1f) == 0x19 || op == 0xbe ? st.y : st.x)) & 0xffff;
-            break;
-        default:
-            return false;
-    }
-    if (c64::Bus::plain(ea)) {
-        // STA, STX, STY and everything that reads and writes. The VIC-II would
-        // see old values of what is written behind the clock.
-        const bool writes = (op & 0xe0) == 0x80 || ((op & 3) == 2 && (op & 0xe0) != 0xa0);
-        if (writes && ((ea ^ c64::vicBase()) & 0xc000) == 0) return false;
-        return touch(ea);
-    }
-    // Reading ROM is as good, it does not change.
-    return (op & 0xe0) == 0xa0 && (ea >> 12) != 0xd && ea >= 0xa000 && touch(ea);
-}
-
 static void forget() {
     clearSets();
     s_phase = None;
@@ -192,7 +122,10 @@ static void fail() {
     if (s_backoff < 64) s_backoff *= 2;
 }
 
-// Runs up to budget cycles of a trip, without passing an event.
+// Runs up to budget cycles of a trip, without passing an event, and notes what
+// it touches. This is a small interpreter of its own, for the instructions that
+// waiting loops are made of; anything else, and any access that is not to plain
+// memory, ends the trial with the CPU in front of that instruction.
 static void trial(m6502::State& st, uint32_t budget) {
     if (s_phase == None) {
         clearSets();
@@ -201,27 +134,325 @@ static void trial(m6502::State& st, uint32_t budget) {
         s_phase = Trial;
         s_counts.trials++;
     }
-    const uint32_t from = st.cycles;
-    while (st.cycles - from < budget) {
-        const uint32_t trip = st.cycles - s_head.cycles;
-        if (s_steps == c_maxSteps || trip > c_maxTrip || !look(st)) {
-            fail();
-            return;
+    uint8_t* const mem = c64::g_view;
+    const uint32_t bank = c64::vicBase() >> 14, slow = c64::g_slowMap, head = s_head.pc;
+    const uint32_t start = st.cycles - s_head.cycles, end = start + budget;
+    uint32_t trip = start, pc = st.pc, a = st.a, x = st.x, y = st.y, s = st.s, c = st.c, v = st.v, n = st.n, nz = st.nz;
+    bool good = !st.d, found = false;
+    while (good && trip < end) {
+        const uint32_t op = mem[pc], p1 = mem[(pc + 1) & 0xffff];
+        if (s_steps == c_maxSteps || trip > c_maxTrip || pc > 0xfffc || !touchCode(pc >> 2) || !touchCode((pc + 2) >> 2)) {
+            good = false;
+            break;
         }
+        uint32_t cycles = m6502::c_cycles[op], next = pc + 2, ea = p1;
+        const uint32_t group = op & 3, what = op >> 5;
+        // Where the operand is. 0x10000 stands for the accumulator.
+        switch (op & 0x1f) {
+            case 0x00:
+                if (op < 0xa0) {
+                    if (op == 0x20) {
+                        const uint32_t second = (s - 1) & 0xff;
+                        if (!touch(0x100 + s) || !touch(0x100 + second)) break;
+                        const uint32_t to = p1 | (mem[pc + 2] << 8);
+                        mem[0x100 + s] = (pc + 2) >> 8;
+                        mem[0x100 + second] = pc + 2;
+                        s = (s - 2) & 0xff;
+                        next = to;
+                    } else if (op == 0x60) {
+                        const uint32_t lo = 0x100 + ((s + 1) & 0xff), hi = 0x100 + ((s + 2) & 0xff);
+                        if (!touch(lo) || !touch(hi)) break;
+                        next = ((mem[lo] | (mem[hi] << 8)) + 1) & 0xffff;
+                        s = (s + 2) & 0xff;
+                    } else {
+                        break;
+                    }
+                    goto done;
+                }
+                [[fallthrough]];
+            case 0x02:
+                if (op == 0x02 || (op & 0x9f) == 0x82 || op < 0xa0) break;
+                [[fallthrough]];
+            case 0x09:
+                if (op == 0x89) break;
+                ea = pc + 1;
+                goto execute;
+            case 0x01:
+                ea = (p1 + x) & 0xff;
+                if (!touch(ea) || !touch((ea + 1) & 0xff)) break;
+                ea = mem[ea] | (mem[(ea + 1) & 0xff] << 8);
+                goto check;
+            case 0x11: {
+                if (!touch(p1) || !touch((p1 + 1) & 0xff)) break;
+                const uint32_t base = mem[p1] | (mem[(p1 + 1) & 0xff] << 8);
+                ea = (base + y) & 0xffff;
+                if (what != 4) cycles += ((base ^ ea) >> 8) & 1;
+                goto check;
+            }
+            case 0x04:
+                if (op == 0x04 || op == 0x44 || op == 0x64) break;
+                [[fallthrough]];
+            case 0x05:
+            case 0x06:
+                if (!touch(ea)) break;
+                goto execute;
+            case 0x14:
+                if (op != 0x94 && op != 0xb4) break;
+                [[fallthrough]];
+            case 0x15:
+            case 0x16:
+                ea = (p1 + ((op & 0xdf) == 0x96 ? y : x)) & 0xff;
+                if (!touch(ea)) break;
+                goto execute;
+            case 0x08:
+                next = pc + 1;
+                switch (op) {
+                    case 0x48:
+                        if (!touch(0x100 + s)) goto refuse;
+                        mem[0x100 + s] = a;
+                        s = (s - 1) & 0xff;
+                        goto done;
+                    case 0x68:
+                        s = (s + 1) & 0xff;
+                        if (!touch(0x100 + s)) {
+                            s = (s - 1) & 0xff;
+                            goto refuse;
+                        }
+                        a = n = nz = mem[0x100 + s];
+                        goto done;
+                    case 0x88:
+                        y = n = nz = (y - 1) & 0xff;
+                        goto done;
+                    case 0xa8:
+                        y = n = nz = a;
+                        goto done;
+                    case 0xc8:
+                        y = n = nz = (y + 1) & 0xff;
+                        goto done;
+                    case 0xe8:
+                        x = n = nz = (x + 1) & 0xff;
+                        goto done;
+                }
+                break;
+            case 0x18:
+                next = pc + 1;
+                switch (op) {
+                    case 0x18:
+                        c = 0;
+                        goto done;
+                    case 0x38:
+                        c = 1;
+                        goto done;
+                    case 0x98:
+                        a = n = nz = y;
+                        goto done;
+                    case 0xb8:
+                        v = 0;
+                        goto done;
+                }
+                break;
+            case 0x0a:
+                next = pc + 1;
+                switch (op) {
+                    case 0x8a:
+                        a = n = nz = x;
+                        goto done;
+                    case 0xaa:
+                        x = n = nz = a;
+                        goto done;
+                    case 0xca:
+                        x = n = nz = (x - 1) & 0xff;
+                        goto done;
+                    case 0xea:
+                        goto done;
+                }
+                ea = 0x10000;
+                goto execute;
+            case 0x10: {
+                const bool taken = (what < 2   ? (n >> 7) & 1
+                                    : what < 4 ? v
+                                    : what < 6 ? c
+                                               : (uint32_t)(nz == 0)) == (what & 1);
+                if (taken) {
+                    const uint32_t to = (next + (int8_t)p1) & 0xffff;
+                    cycles += 1 + (((next ^ to) >> 8) & 1);
+                    next = to;
+                }
+                goto done;
+            }
+            case 0x0c:
+                if (op == 0x4c) {
+                    next = p1 | (mem[pc + 2] << 8);
+                    goto done;
+                }
+                if (op == 0x0c || op == 0x6c) break;
+                [[fallthrough]];
+            case 0x0d:
+            case 0x0e:
+                next = pc + 3;
+                ea = p1 | (mem[pc + 2] << 8);
+                goto check;
+            case 0x19:
+                if (0) {
+                    case 0x1c:
+                        if (op != 0xbc) break;
+                        [[fallthrough]];
+                    case 0x1d:
+                    case 0x1e:
+                        if (op == 0x9e) break;
+                }
+                {
+                    next = pc + 3;
+                    const uint32_t base = p1 | (mem[pc + 2] << 8);
+                    ea = (base + ((op & 0x1f) == 0x19 || op == 0xbe ? y : x)) & 0xffff;
+                    if (group != 2 ? what != 4 : what == 5) cycles += ((base ^ ea) >> 8) & 1;
+                }
+                goto check;
+        }
+    refuse:
+        good = false;
+        break;
+
+    check : {
+        // The VIC-II would see old values of what is written behind the clock.
+        // Reading ROM is as good as RAM, it does not change.
+        const bool writes = group == 1 ? what == 4 : group == 2 ? what != 5 : what == 4;
+        if (ea < 2 || ((slow >> (ea >> 12)) & 1)) {
+            if (writes || ea < 0xa000 || (ea >> 12) == 0xd) goto refuse;
+        }
+        if (writes && (ea >> 14) == bank) goto refuse;
+        // A write to translated code is for the recompiler to see.
+        if (writes && st.codeBits && ((st.codeBits[ea >> 3] >> (ea & 7)) & 1)) goto refuse;
+        if (!touch(ea)) goto refuse;
+    }
+    execute:
+        if (group == 1) {
+            const uint32_t m = mem[ea];
+            switch (what) {
+                case 0:
+                    a = n = nz = a | m;
+                    break;
+                case 1:
+                    a = n = nz = a & m;
+                    break;
+                case 2:
+                    a = n = nz = a ^ m;
+                    break;
+                case 3: {
+                    const uint32_t r = a + m + c;
+                    v = ((~(a ^ m) & (a ^ r)) >> 7) & 1;
+                    c = r >> 8;
+                    a = n = nz = r & 0xff;
+                    break;
+                }
+                case 4:
+                    mem[ea] = a;
+                    break;
+                case 5:
+                    a = n = nz = m;
+                    break;
+                case 6:
+                    c = a >= m;
+                    n = nz = (a - m) & 0xff;
+                    break;
+                case 7: {
+                    const uint32_t r = a - m - (c ^ 1);
+                    v = (((a ^ m) & (a ^ r)) >> 7) & 1;
+                    c = (r >> 8) ? 0 : 1;
+                    a = n = nz = r & 0xff;
+                    break;
+                }
+            }
+        } else if (group == 2) {
+            if (what == 4) {
+                mem[ea] = x;
+            } else if (what == 5) {
+                x = n = nz = mem[ea];
+            } else {
+                uint32_t m = ea == 0x10000 ? a : mem[ea];
+                const uint32_t old = c;
+                switch (what) {
+                    case 0:
+                        c = m >> 7;
+                        m = m << 1;
+                        break;
+                    case 1:
+                        c = m >> 7;
+                        m = m << 1 | old;
+                        break;
+                    case 2:
+                        c = m & 1;
+                        m = m >> 1;
+                        break;
+                    case 3:
+                        c = m & 1;
+                        m = m >> 1 | old << 7;
+                        break;
+                    case 6:
+                        m--;
+                        break;
+                    case 7:
+                        m++;
+                        break;
+                }
+                n = nz = m & 0xff;
+                if (ea == 0x10000) {
+                    a = n;
+                } else {
+                    mem[ea] = n;
+                }
+            }
+        } else {
+            const uint32_t m = mem[ea];
+            switch (what) {
+                case 1:
+                    v = (m >> 6) & 1;
+                    n = m;
+                    nz = a & m;
+                    break;
+                case 4:
+                    mem[ea] = y;
+                    break;
+                case 5:
+                    y = n = nz = m;
+                    break;
+                case 6:
+                case 7: {
+                    const uint32_t r = what == 6 ? y : x;
+                    c = r >= m;
+                    n = nz = (r - m) & 0xff;
+                    break;
+                }
+            }
+        }
+    done:
         s_offset[s_steps++] = trip;
-        const m6502::Stop why = m6502::run<false, false, c64::Bus>(st, 1);
-        if (why != m6502::Stop::Budget) {
-            fail();
-            return;
+        trip += cycles;
+        pc = next;
+        if (pc == head && a == s_head.a && x == s_head.x && y == s_head.y && s == s_head.s && c == s_head.c && v == s_head.v &&
+            ((n ^ s_head.n) & 0x80) == 0 && (nz == 0) == (s_head.nz == 0) && sameBytes()) {
+            found = true;
+            break;
         }
-        if (st.pc == s_head.pc && sameRegisters(st, s_head) && sameBytes()) {
-            s_period = st.cycles - s_head.cycles;
-            s_real = s_at = 0;
-            s_phase = Known;
-            s_backoff = 1;
-            s_counts.found++;
-            return;
-        }
+    }
+    st.pc = pc;
+    st.a = a;
+    st.x = x;
+    st.y = y;
+    st.s = s;
+    st.c = c;
+    st.v = v;
+    st.n = n;
+    st.nz = nz;
+    st.cycles = s_head.cycles + trip;
+    if (found) {
+        s_period = trip;
+        s_real = s_at = 0;
+        s_phase = Known;
+        s_backoff = 1;
+        s_counts.found++;
+    } else if (!good) {
+        fail();
     }
 }
 

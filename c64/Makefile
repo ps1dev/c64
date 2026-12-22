@@ -11,7 +11,8 @@ sidout.cpp \
 
 CPPFLAGS += -I../nugget
 CXXFLAGS = -std=c++20
-CPPFLAGS += -O3 $(EXTRA)
+CPPFLAGS += $(EXTRA)
+BUILD ?= ReleaseFast
 
 # The ROMs are MEGA65 Open ROMs (LGPL-3), fetched at build time rather than
 # kept in this tree. Pinned to a commit so the build is reproducible.
