@@ -26,14 +26,27 @@ roms.h: basic_generic.rom kernal_generic.rom chargen_openroms.rom
 
 c64main.o c64main.dep: roms.h
 
+# GAME=trex builds in T-Rex 64 by Maciej Malecki (MIT licence,
+# https://github.com/maciejmalecki/trex64), fetched from its release.
+ifeq ($(GAME),trex)
+PRG = trex
+trex.zip:
+	curl -sSLf -o $@ https://github.com/maciejmalecki/trex64/releases/download/1.0.2/trex.zip
+	echo "f3b16db9b0811041f42f64503ff2abe253d9a53f93e296cbbd33792ccaed958a  $@" | sha256sum -c -
+trex.prg: trex.zip
+	unzip -p $< rex.prg > $@
+endif
+
 # PRG=<name> builds prg/<name>.c with cc65 and starts it at PRG_ENTRY once the
 # machine reaches READY. The KERNAL is all a cc65 program needs.
 ifdef PRG
 CL65 ?= cl65
 PRG_ENTRY ?= 0x080d
 CPPFLAGS += -DC64_PRG=$(PRG_ENTRY)
+ifndef GAME
 $(PRG).prg: prg/$(PRG).c
 	$(CL65) -t c64 -O -o $@ $<
+endif
 prg.h: $(PRG).prg
 	xxd -i -n c_prg $< | sed 's/^unsigned char/static const unsigned char/; s/^unsigned int/static const unsigned int/' > $@
 c64main.o c64main.dep: prg.h

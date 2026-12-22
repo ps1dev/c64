@@ -8,3 +8,4 @@ host/run
 roms.h
 prg.h
 *.prg
+*.zip

@@ -264,35 +264,36 @@ void spriteEvent(uint32_t line) {
     findSpriteEvent(line + 1);
 }
 
-// The opaque pixels of a segment's shape k lines down, as a mask indexed by the
-// pixel's own X: bit p of the low word is pixel p, bit p-32 of the high word is
-// pixel 32+p. An expanded sprite is 48 pixels wide. No 64-bit math, since the
-// psyqo freestanding runtime has no __ashldi3.
-void opaqueRow(const SpriteSeg& g, uint32_t k, uint32_t& lo, uint32_t& hi) {
+// A row of up to 48 pixels, the leftmost in bit 31 of hi. Two words, because a
+// 64-bit shift is a library call here.
+struct Row {
+    uint32_t hi, lo;
+};
+
+// The opaque pixels of a segment's shape k lines down.
+Row opaqueRow(const SpriteSeg& g, uint32_t k) {
     const uint32_t row = (g.row2 + ((g.flags & c_sprExpandY) ? k : k * 2)) >> 1;
-    uint32_t b = shapeRow(g_shapes[g.shape], row);  // leftmost pixel in bit 23
+    uint32_t b = shapeRow(g_shapes[g.shape], row);
     if (g.flags & c_sprMulticolor) {
         b |= (b >> 1) & 0x555555;
         b |= (b & 0x555555) << 1;
     }
-    if (!(g.flags & c_sprExpandX)) {
-        // Pixel p is bit 23-p; put it at bit p.
-        uint32_t r = 0;
-        for (uint32_t i = 0; i < 24; i++) r |= ((b >> (23 - i)) & 1) << i;
-        lo = r;
-        hi = 0;
-        return;
-    }
-    lo = hi = 0;
-    for (uint32_t i = 0; i < 24; i++) {
-        if (!((b >> (23 - i)) & 1)) continue;
-        const uint32_t p = i * 2;
-        if (p < 32) lo |= 1u << p;
-        else hi |= 1u << (p - 32);
-        const uint32_t q = p + 1;
-        if (q < 32) lo |= 1u << q;
-        else hi |= 1u << (q - 32);
-    }
+    if (!(g.flags & c_sprExpandX)) return {b << 8, 0};
+    // Every pixel twice.
+    auto twice = [](uint32_t v) {
+        v = (v | (v << 8)) & 0x00ff00ff;
+        v = (v | (v << 4)) & 0x0f0f0f0f;
+        v = (v | (v << 2)) & 0x33333333;
+        v = (v | (v << 1)) & 0x55555555;
+        return v | (v << 1);
+    };
+    return {twice(b >> 8), twice(b & 0xff) << 16};
+}
+
+Row right(Row r, uint32_t n) {
+    if (n == 0) return r;
+    if (n >= 32) return {0, r.hi >> (n - 32)};
+    return {r.hi >> n, (r.lo >> n) | (r.hi << (32 - n))};
 }
 
 // Sprite-sprite collisions of the segments closed since the last call.
@@ -303,26 +304,23 @@ void collideSprites() {
             const SpriteSeg& b = g_sprites[j];
             const uint8_t both = (1 << a.sprite) | (1 << b.sprite);
             if (a.sprite == b.sprite || (s_collision[0] & both) == both) continue;
-            const uint32_t lo = a.line > b.line ? a.line : b.line;
+            const uint32_t from = a.line > b.line ? a.line : b.line;
             const uint32_t ea = a.line + a.lines, eb = b.line + b.lines;
-            const uint32_t hi = ea < eb ? ea : eb;
-            const int32_t dx = (int32_t)b.x - (int32_t)a.x;  // b's pixels sit dx right of a's
-            if (lo >= hi || dx >= 48 || dx <= -48) continue;
-            bool hit = false;
-            for (uint32_t l = lo; l < hi && !hit; l++) {
-                uint32_t alo, ahi, blo, bhi;
-                opaqueRow(a, l - a.line, alo, ahi);
-                opaqueRow(b, l - b.line, blo, bhi);
-                for (uint32_t p = 0; p < 48 && !hit; p++) {
-                    const uint32_t ap = (p < 32 ? alo >> p : ahi >> (p - 32)) & 1;
-                    if (!ap) continue;
-                    const int32_t pb = (int32_t)p - dx;
-                    if (pb < 0 || pb >= 48) continue;
-                    const uint32_t bp = (pb < 32 ? blo >> pb : bhi >> (pb - 32)) & 1;
-                    if (bp) hit = true;
+            const uint32_t to = ea < eb ? ea : eb;
+            const int32_t dx = (int32_t)b.x - (int32_t)a.x;
+            if (from >= to || dx >= 48 || dx <= -48) continue;
+            for (uint32_t l = from; l < to; l++) {
+                Row ra = opaqueRow(a, l - a.line), rb = opaqueRow(b, l - b.line);
+                if (dx >= 0) {
+                    rb = right(rb, dx);
+                } else {
+                    ra = right(ra, -dx);
+                }
+                if ((ra.hi & rb.hi) | (ra.lo & rb.lo)) {
+                    s_collision[0] |= both;
+                    break;
                 }
             }
-            if (hit) s_collision[0] |= both;
         }
     }
     s_collideFrom = g_spriteCount;
