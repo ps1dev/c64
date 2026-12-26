@@ -140,7 +140,12 @@ static inline void interrupt(State& st, uint32_t vector) {
 // 0 and 1, where nothing is ever translated. Smc enables the codeBits
 // check on every store.
 template <bool BlockMode = false, bool Smc = false, typename Bus = FlatBus>
-__attribute__((noinline)) static Stop run(State& st, uint32_t budget) {
+#ifdef _MSC_VER
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+static Stop run(State& st, uint32_t budget) {
     uint8_t* const mem = st.mem;
     uint32_t cyc = st.cycles;
     uint32_t limit = cyc + budget;
@@ -151,6 +156,14 @@ __attribute__((noinline)) static Stop run(State& st, uint32_t budget) {
     Stop why = Stop::Budget;
     bool smcHit = false;
 
+// A block with a value. cl does not have GCC's, and a lambda does the same there.
+#ifdef _MSC_VER
+#define EXPRESSION(...) ([&]() -> uint32_t { __VA_ARGS__ }())
+#define RESULT return
+#else
+#define EXPRESSION(...) ({ __VA_ARGS__ })
+#define RESULT
+#endif
 #define RD(addr) (Bus::read(mem, (addr) & 0xffff, cyc))
 #define SMCCHK(addr)                                                     \
     if (Smc) {                                                           \
@@ -177,26 +190,26 @@ __attribute__((noinline)) static Stop run(State& st, uint32_t budget) {
 #define ZPX() ((mem[pc++ & 0xffff] + x) & 0xff)
 #define ZPY() ((mem[pc++ & 0xffff] + y) & 0xff)
 #define ABS() (pc += 2, mem[(pc - 2) & 0xffff] | (mem[(pc - 1) & 0xffff] << 8))
-#define ABSI(r, pen)                                \
-    ({                                              \
-        uint32_t base_ = ABS();                     \
-        uint32_t ea_ = (base_ + (r)) & 0xffff;      \
-        if (pen) cyc += ((base_ ^ ea_) >> 8) & 1;   \
-        ea_;                                        \
-    })
-#define INDX()                                                              \
-    ({                                                                      \
-        uint32_t zp_ = (mem[pc++ & 0xffff] + x) & 0xff;                     \
-        (uint32_t)(mem[zp_] | (mem[(zp_ + 1) & 0xff] << 8));                \
-    })
-#define INDY(pen)                                                           \
-    ({                                                                      \
-        uint32_t zp_ = mem[pc++ & 0xffff];                                  \
-        uint32_t base_ = mem[zp_] | (mem[(zp_ + 1) & 0xff] << 8);           \
-        uint32_t ea_ = (base_ + y) & 0xffff;                                \
-        if (pen) cyc += ((base_ ^ ea_) >> 8) & 1;                           \
-        ea_;                                                                \
-    })
+#define ABSI(r, pen)                              \
+    EXPRESSION(                                   \
+        uint32_t base_ = ABS();                   \
+        uint32_t ea_ = (base_ + (r)) & 0xffff;    \
+        if (pen) cyc += ((base_ ^ ea_) >> 8) & 1; \
+        RESULT ea_;                               \
+    )
+#define INDX()                                                      \
+    EXPRESSION(                                                     \
+        uint32_t zp_ = (mem[pc++ & 0xffff] + x) & 0xff;             \
+        RESULT (uint32_t)(mem[zp_] | (mem[(zp_ + 1) & 0xff] << 8)); \
+    )
+#define INDY(pen)                                                 \
+    EXPRESSION(                                                   \
+        uint32_t zp_ = mem[pc++ & 0xffff];                        \
+        uint32_t base_ = mem[zp_] | (mem[(zp_ + 1) & 0xff] << 8); \
+        uint32_t ea_ = (base_ + y) & 0xffff;                      \
+        if (pen) cyc += ((base_ ^ ea_) >> 8) & 1;                 \
+        RESULT ea_;                                               \
+    )
 #define PUSH(val)                                                \
     {                                                            \
         mem[0x100 + s] = (uint8_t)(val);                         \
@@ -576,6 +589,8 @@ out:
     st.n = n;
     st.nz = nz;
     return why;
+#undef EXPRESSION
+#undef RESULT
 #undef RD
 #undef WR
 #undef RMWWR

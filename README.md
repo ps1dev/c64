@@ -9,6 +9,12 @@ A Commodore 64 running on the PlayStation, built on [nugget](https://github.com/
   every frame, and `listen` does the same for the sound with a cycle-by-cycle SID. Both references are written from
   published descriptions of the chips.
 
+`host/` needs GNU make, curl and a C++20 compiler, and nothing for the PlayStation: `make -C host`, then run
+`build/run <program>.prg` from inside `host/`. It builds on Linux and Windows. On Windows use a regular Command
+Prompt or PowerShell, with Visual Studio's "Desktop development with C++" workload installed, and make from
+`winget install ezwinports.make`. A new program for the PC takes a few lines of Makefile, see `mk/host.mk` and
+`host/Makefile`. The PlayStation side (`c64/`) has only been built on Linux.
+
 ROMs are the MEGA65 Open ROMs (LGPL-3), and the Dormann test binary is GPL-3. Both are fetched at build time and never
 committed here.
 
