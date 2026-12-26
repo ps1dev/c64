@@ -8,5 +8,3 @@ SRCS_listen := listen.cpp $(MACHINE)
 DEFS_listen := $(DEFS_run) -DC64_HOST_ONLY
 
 include ../mk/host.mk
-
-all: $(ROMS)

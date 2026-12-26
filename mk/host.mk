@@ -4,8 +4,7 @@
 #   SRCS_<name>  its sources, with paths from the Makefile
 #   DEFS_<name>  its -D and -I options
 # `make check-<name>` runs one of them with $(ARGS_<name>), and fails if it returns non-zero.
-# Every program also depends on the machine's headers. The ROMs are fetched next to the
-# Makefile: list $(ROMS) as a prerequisite of what reads them.
+# Every program also depends on the machine's headers, and the ROMs are fetched next to the Makefile.
 all:
 
 MK   := $(dir $(lastword $(MAKEFILE_LIST)))
@@ -77,15 +76,15 @@ CXXFLAGS ?= -O2 -Wall
 build_program = $(HOST_CXX) $(CXXFLAGS) -std=c++20 $(DEFS_$(1)) -o $@ $(SRCS_$(1))
 endif
 
-HEADERS := $(wildcard $(ROOT)/c64/*.hh $(ROOT)/m6502bench/*.hh *.hh)
+HEADERS := $(wildcard $(ROOT)/c64/*.hh $(ROOT)/m6502bench/*.hh *.hh stub/*/*.hh)
 
-all: $(PROGRAMS:%=build/%$(EXE))
+all: $(PROGRAMS:%=build/%$(EXE)) $(ROMS)
 
 .SECONDEXPANSION:
 $(PROGRAMS:%=build/%$(EXE)): build/%$(EXE): $$(SRCS_$$*) $(HEADERS) | build
 	$(call build_program,$*)
 
-$(PROGRAMS:%=check-%): check-%: build/%$(EXE)
+$(PROGRAMS:%=check-%): check-%: build/%$(EXE) $(ROMS)
 	$(call run,build/$*) $(ARGS_$*)
 
 $(ROMS):
