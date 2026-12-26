@@ -1,0 +1,55 @@
+name: host
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  host:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install make, and leave only what a plain Windows has on PATH
+        if: runner.os == 'Windows'
+        run: |
+          choco install make --version=4.4.1 -y --no-progress
+          "PATH=C:\Windows\System32;C:\Windows;C:\Windows\System32\WindowsPowerShell\v1.0;C:\ProgramData\chocolatey\lib\make\tools\install\bin;C:\Program Files\Git\cmd;C:\Program Files\PowerShell\7" >> $env:GITHUB_ENV
+      - name: Build
+        run: |
+          if ($IsWindows) {
+            foreach ($t in 'g++', 'cl', 'sh', 'rm') { if (Get-Command $t -CommandType Application -ErrorAction SilentlyContinue) { throw "$t is on PATH" } }
+          }
+          make -C host -j3
+          if ($LASTEXITCODE) { throw 'build failed' }
+      - name: T-Rex 64 gives the same pictures and the same sound everywhere
+        run: |
+          cd host
+          curl -sSfL --retry 3 -o trex.zip https://github.com/maciejmalecki/trex64/releases/download/1.0.2/trex.zip
+          Expand-Archive trex.zip trex
+          $exe = if ($IsWindows) { '.exe' } else { '' }
+          & "build/run$exe" trex/rex.prg -f 600 -H > run.txt
+          if ($LASTEXITCODE) { throw 'run failed' }
+          Get-Content run.txt -Tail 2
+          $lines = (Get-Content run.txt) -join "`n"
+          $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($lines)))
+          $hash
+          if ($hash -ne $env:RUN_SHA256) { throw 'the pictures changed: if that is intended, update RUN_SHA256' }
+        env:
+          RUN_SHA256: 8EE3C6A33F80640DB49179B5C118926AF97705C7C4FD5C79311ABDE206C95447
+      - name: Clean
+        run: |
+          make -C host clean
+          if ($LASTEXITCODE -or (Test-Path host/build)) { throw 'clean failed' }

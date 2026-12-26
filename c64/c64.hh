@@ -30,6 +30,12 @@ SOFTWARE.
 
 #include "../m6502bench/m6502.hh"
 
+#ifdef _MSC_VER
+#include <string.h>
+#define __builtin_memcpy memcpy
+#define __builtin_memset memset
+#endif
+
 // A C64 (NTSC, 6567R8 VIC-II) on top of the m6502 core. CPU and VIC-II share
 // one clock of 65 cycles per raster line. Between two events the CPU gets the
 // same number of cycles on every line: 65, less what sprite DMA takes. A bad
