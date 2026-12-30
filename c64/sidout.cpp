@@ -33,9 +33,9 @@ SOFTWARE.
 #include "common/syscalls/syscalls.h"
 #include "psyqo/kernel.hh"
 #include "psyqo/spu.hh"
-#include "sid.hh"
+#include "c64/sid.hh"
 #ifdef C64_SAMPLE
-#include "c64.hh"
+#include "c64/c64.hh"
 #endif
 
 // SPU voices 0 to 2 play the tones of the SID's voices, 3 to 5 their noise.

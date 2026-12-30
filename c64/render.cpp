@@ -24,12 +24,12 @@ SOFTWARE.
 
 */
 
-#include "render.hh"
+#include "c64/render.hh"
 
 #include <stddef.h>
 
-#include "c64.hh"
-#include "palette.hh"
+#include "c64/c64.hh"
+#include "c64/palette.hh"
 
 // VRAM, outside the two 368x240 buffers at x = 0:
 //   384,0     256 CLUTs {clear, clear, b, c}, then 256 CLUTs {a, b}, a opaque

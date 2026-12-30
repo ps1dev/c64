@@ -28,7 +28,7 @@ SOFTWARE.
 
 #include <stdint.h>
 
-#include "../m6502bench/m6502.hh"
+#include "m6502bench/m6502.hh"
 
 #ifdef _MSC_VER
 #include <string.h>

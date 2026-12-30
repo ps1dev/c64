@@ -26,8 +26,8 @@ SOFTWARE.
 
 // The m6502bench recompiler, built against the C64 bus.
 
-#define M6502JIT_BUS_HEADER "../c64/c64.hh"
+#define M6502JIT_BUS_HEADER "c64/c64.hh"
 #define M6502JIT_BUS c64::Bus
 #define M6502JIT_ARENA_WORDS (152 * 1024)
 
-#include "../m6502bench/m6502jit.cpp"
+#include "m6502bench/m6502jit.cpp"

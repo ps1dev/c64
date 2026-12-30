@@ -26,9 +26,9 @@ SOFTWARE.
 
 // Draws a recorded VIC-II frame with the PlayStation's GPU.
 
-#include "disc.hh"
+#include "c64/disc.hh"
 
-#include "c64.hh"
+#include "c64/c64.hh"
 #include "common/kernel/pcdrv.h"
 #include "common/syscalls/syscalls.h"
 #include "psyqo/cdrom-device.hh"

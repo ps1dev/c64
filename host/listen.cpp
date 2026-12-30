@@ -46,8 +46,8 @@ SOFTWARE.
 #include <string>
 #include <vector>
 
-#include "../c64/c64.hh"
-#include "../c64/sid.hh"
+#include "c64/c64.hh"
+#include "c64/sid.hh"
 
 static uint8_t s_basic[8192], s_kernal[8192], s_chargen[4096], s_prg[65538];
 

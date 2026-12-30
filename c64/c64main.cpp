@@ -36,21 +36,21 @@ SOFTWARE.
 
 #include <stdint.h>
 
-#include "c64.hh"
-#include "palette.hh"
-#include "disc.hh"
-#include "render.hh"
-#include "sid.hh"
-#include "../m6502bench/m6502jit.hh"
+#include "c64/c64.hh"
+#include "c64/palette.hh"
+#include "c64/disc.hh"
+#include "c64/render.hh"
+#include "c64/sid.hh"
+#include "m6502bench/m6502jit.hh"
 #include "common/hardware/counters.h"
 #include "common/syscalls/syscalls.h"
 #include "psyqo/advancedpad.hh"
 #include "psyqo/application.hh"
 #include "psyqo/gpu.hh"
 #include "psyqo/scene.hh"
-#include "roms.h"
+#include "c64/roms.h"
 #ifdef C64_PRG
-#include "prg.h"
+#include "c64/prg.h"
 #endif
 
 // Frames between two timing reports. Printing one takes longer than a frame.

@@ -28,7 +28,7 @@ SOFTWARE.
 
 #include <stdint.h>
 
-#include "m6502.hh"
+#include "m6502bench/m6502.hh"
 
 // A 6502 -> MIPS I translator. Code is interpreted until a block entry point has
 // been reached THRESHOLD times, then translated. Blocks are superblocks: a

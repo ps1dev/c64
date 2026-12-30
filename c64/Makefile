@@ -10,7 +10,7 @@ render.cpp \
 sid.cpp \
 sidout.cpp \
 
-CPPFLAGS += -I../nugget
+CPPFLAGS += -I.. -I../nugget
 CXXFLAGS = -std=c++20
 CPPFLAGS += $(EXTRA)
 BUILD ?= ReleaseFast

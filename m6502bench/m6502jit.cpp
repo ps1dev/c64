@@ -24,7 +24,7 @@ SOFTWARE.
 
 */
 
-#include "m6502jit.hh"
+#include "m6502bench/m6502jit.hh"
 
 #include "common/util/encoder.hh"
 
