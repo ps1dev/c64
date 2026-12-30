@@ -29,7 +29,7 @@ SOFTWARE.
 
 #include <initializer_list>
 
-#include "../machine.hh"
+#include "test/machine.hh"
 #include "feed.hh"
 #include "gtest/gtest.h"
 
