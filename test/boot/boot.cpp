@@ -26,7 +26,7 @@ SOFTWARE.
 
 // From a reset to READY., on the interpreter.
 
-#include "../machine.hh"
+#include "test/machine.hh"
 #include "gtest/gtest.h"
 
 TEST(Boot, Ready) {

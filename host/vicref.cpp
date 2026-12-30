@@ -30,11 +30,11 @@ SOFTWARE.
 // It shares nothing with the PlayStation renderer: it follows the register
 // writes and reads memory as the frame goes by, so the two can be compared.
 
-#include "vicref.hh"
+#include "host/vicref.hh"
 
 #include <string.h>
 
-#include "../c64/c64.hh"
+#include "c64/c64.hh"
 
 using namespace c64;
 

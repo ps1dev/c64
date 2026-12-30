@@ -35,7 +35,7 @@ SOFTWARE.
 #include <string>
 #include <vector>
 
-#include "../c64/c64.hh"
+#include "c64/c64.hh"
 
 namespace machine {
 

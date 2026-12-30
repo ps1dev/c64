@@ -39,8 +39,8 @@ SOFTWARE.
 //
 // Part of c64.cpp, the only file that includes it.
 
-#include "../m6502bench/m6502.hh"
-#include "c64.hh"
+#include "m6502bench/m6502.hh"
+#include "c64/c64.hh"
 
 namespace idle {
 

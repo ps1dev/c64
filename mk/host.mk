@@ -2,7 +2,7 @@
 # before including this:
 #   PROGRAMS     programs to build, each as build/<name>
 #   SRCS_<name>  its sources, with paths from the Makefile
-#   DEFS_<name>  its -D and -I options
+#   DEFS_<name>  its -D and -I options. The root of the repository is always on the path.
 # `make check-<name>` runs one of them with $(ARGS_<name>), and fails if it returns non-zero.
 # Every program also depends on the machine's headers, and the ROMs are fetched next to the Makefile.
 #
@@ -85,13 +85,13 @@ endif
 ifneq (,$(filter cl clang-cl,$(basename $(notdir $(subst ",,$(HOST_CXX))))))
 CXXFLAGS ?= -O2
 OBJ       := .obj
-compile    = $(HOST_CXX) -nologo $(CXXFLAGS) -std:c++20 -EHsc -utf-8 -DNOMINMAX -D_CRT_SECURE_NO_WARNINGS
+compile    = $(HOST_CXX) -nologo $(CXXFLAGS) -I$(ROOT) -std:c++20 -EHsc -utf-8 -DNOMINMAX -D_CRT_SECURE_NO_WARNINGS
 build_program = $(if $(wildcard build/$(1).obj),,mkdir build\$(1).obj &&) $(compile) $(DEFS_$(1)) $(SRCS_$(1)) -Fobuild/$(1).obj/ -Fe$@
 build_object  = $(compile) $(1) -c $(2) -Fo$@
 else
 CXXFLAGS ?= -O2 -Wall
 OBJ       := .o
-compile    = $(HOST_CXX) $(CXXFLAGS) -std=c++20
+compile    = $(HOST_CXX) $(CXXFLAGS) -I$(ROOT) -std=c++20
 build_program = $(compile) $(DEFS_$(1)) -o $@ $(SRCS_$(1))
 build_object  = $(compile) $(1) -c $(2) -o $@
 endif

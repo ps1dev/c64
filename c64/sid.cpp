@@ -26,7 +26,7 @@ SOFTWARE.
 
 // Draws a recorded VIC-II frame with the PlayStation's GPU.
 
-#include "sid.hh"
+#include "c64/sid.hh"
 
 namespace sid {
 

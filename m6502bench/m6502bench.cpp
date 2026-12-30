@@ -39,9 +39,9 @@ SOFTWARE.
 #include "psyqo/gpu.hh"
 #include "psyqo/scene.hh"
 
-#include "functest.h"
-#include "m6502.hh"
-#include "m6502jit.hh"
+#include "m6502bench/functest.h"
+#include "m6502bench/m6502.hh"
+#include "m6502bench/m6502jit.hh"
 
 namespace {
 

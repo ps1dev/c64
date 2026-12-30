@@ -24,10 +24,10 @@ SOFTWARE.
 
 */
 
-#include "c64.hh"
+#include "c64/c64.hh"
 
-#include "idle.hh"
-#include "sid.hh"
+#include "c64/idle.hh"
+#include "c64/sid.hh"
 
 namespace c64 {
 

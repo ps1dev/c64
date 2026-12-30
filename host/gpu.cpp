@@ -28,7 +28,7 @@ SOFTWARE.
 #include <stdlib.h>
 #include <string.h>
 
-#include "../c64/palette.hh"
+#include "c64/palette.hh"
 #include "psyqo/gpu.hh"
 
 void psyqo::GPU::uploadToVRAM(const uint16_t* data, Rect r) {

@@ -5,7 +5,7 @@ SRCS = \
 m6502bench.cpp \
 m6502jit.cpp \
 
-CPPFLAGS += -I../nugget
+CPPFLAGS += -I.. -I../nugget
 CXXFLAGS = -std=c++20
 CPPFLAGS += -O3 $(EXTRA)
 

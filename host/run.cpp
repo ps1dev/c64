@@ -43,11 +43,11 @@ SOFTWARE.
 #include <set>
 #include <string>
 
-#include "../c64/c64.hh"
-#include "../c64/palette.hh"
-#include "../c64/render.hh"
+#include "c64/c64.hh"
+#include "c64/palette.hh"
+#include "c64/render.hh"
 #include "psyqo/gpu.hh"
-#include "vicref.hh"
+#include "host/vicref.hh"
 
 static uint8_t s_basic[8192], s_kernal[8192], s_chargen[4096], s_prg[65538];
 
