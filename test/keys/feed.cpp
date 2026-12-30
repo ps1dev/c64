@@ -24,7 +24,7 @@ SOFTWARE.
 
 */
 
-#include "../../c64/keyboard.hh"
+#include "c64/keyboard.hh"
 #include "feed.hh"
 
 void feed(const uint8_t poll[12]) { keyboard::poll(poll); }

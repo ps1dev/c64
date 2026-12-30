@@ -30,7 +30,7 @@ SOFTWARE.
 #include <initializer_list>
 #include <vector>
 
-#include "../../c64/c64.hh"
+#include "c64/c64.hh"
 #include "feed.hh"
 #include "gtest/gtest.h"
 
